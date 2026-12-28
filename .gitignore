@@ -31,6 +31,9 @@ mobile/ios/
 .env.*
 !.env.example
 local.properties
+*-firebase-adminsdk-*.json
+google-services.json
+mobile/google-services.json
 
 # Logs & temp
 *.log
@@ -44,3 +47,4 @@ yarn-error.*
 Thumbs.db
 .vscode/
 .idea/
+/adda-zone-picnic-firebase-adminsdk-fbsvc-20aaee4670.json

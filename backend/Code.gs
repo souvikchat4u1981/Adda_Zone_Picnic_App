@@ -17,7 +17,7 @@ const TABLES = {
   ],
   Users: [
     'id', 'name', 'family_name', 'email', 'phone',
-    'role', 'default_adults', 'default_kids', 'pin', 'created_at',
+    'role', 'default_adults', 'default_kids', 'pin', 'push_token', 'created_at',
   ],
   Picnics: [
     'id', 'year', 'event_type', 'title', 'event_date', 'meet_time',
@@ -143,7 +143,17 @@ function doPost(e) {
 
       case 'insert':
         assertTable_(body.table);
-        return jsonOut_({ ok: true, data: insertRow_(body.table, body.row || {}) });
+        const inserted = insertRow_(body.table, body.row || {});
+        if (body.table === 'Reminders') {
+          try {
+            dispatchReminderPush_(inserted);
+          } catch (_) {}
+        } else if (body.table === 'Messages' || body.table === 'Group_Messages') {
+          try {
+            dispatchChatPush_(body.table, inserted);
+          } catch (_) {}
+        }
+        return jsonOut_({ ok: true, data: inserted });
 
       case 'upsert':
         assertTable_(body.table);
@@ -453,12 +463,122 @@ function getOrCreateSpreadsheet_(rootFolder) {
   return ss;
 }
 
+function dispatchChatPush_(table, msg) {
+  const users = readTable_('Users');
+  const sender = users.find((u) => String(u.id) === String(msg.sender_id));
+  const senderName = sender ? String(sender.name || 'Friend') : 'Friend';
+
+  let title = senderName;
+  let targetUsers = [];
+
+  if (table === 'Group_Messages') {
+    const groups = readTable_('Sub_Groups');
+    const g = groups.find((x) => String(x.id) === String(msg.group_id));
+    title = g ? `${g.emoji || '💬'} ${g.name} · ${senderName}` : senderName;
+    const memberIds = g ? JSON.parse(g.member_ids_json || '[]').map(String) : [];
+    targetUsers = users.filter(
+      (u) => memberIds.indexOf(String(u.id)) !== -1 && String(u.id) !== String(msg.sender_id)
+    );
+  } else {
+    const picnics = readTable_('Picnics');
+    const p = picnics.find((x) => String(x.id) === String(msg.picnic_id));
+    title = p ? `💬 ${p.title} · ${senderName}` : `💬 ${senderName}`;
+    targetUsers = users.filter((u) => String(u.id) !== String(msg.sender_id));
+  }
+
+  const tokens = targetUsers
+    .map((u) => String(u.push_token || '').trim())
+    .filter((t) => t.indexOf('ExponentPushToken[') === 0 || t.indexOf('ExpoPushToken[') === 0);
+
+  if (tokens.length === 0) return;
+
+  const messages = tokens.map((to) => ({
+    to: to,
+    sound: 'default',
+    priority: 'high',
+    channelId: 'alerts',
+    title: title,
+    body: String(msg.text || 'Sent a message'),
+    data: {
+      picnic_id: msg.picnic_id || '',
+      group_id: msg.group_id || '',
+      type: 'chat',
+    },
+  }));
+
+  UrlFetchApp.fetch('https://exp.host/--/api/v2/push/send', {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(messages),
+    muteHttpExceptions: true,
+  });
+}
+
+function dispatchReminderPush_(reminder) {
+  const users = readTable_('Users');
+  let targetUsers = [];
+
+  if (reminder.target_user_id) {
+    // Direct ping to one person
+    targetUsers = users.filter((u) => String(u.id) === String(reminder.target_user_id));
+  } else if (reminder.group_id) {
+    // Sub-group "Call All"
+    const groups = readTable_('Sub_Groups');
+    const g = groups.find((x) => String(x.id) === String(reminder.group_id));
+    const memberIds = g ? JSON.parse(g.member_ids_json || '[]') : [];
+    targetUsers = users.filter(
+      (u) => memberIds.indexOf(String(u.id)) !== -1 && String(u.id) !== String(reminder.created_by)
+    );
+  } else if (reminder.is_broadcast) {
+    // Event "Call Everyone"
+    targetUsers = users.filter((u) => String(u.id) !== String(reminder.created_by));
+  }
+
+  const tokens = targetUsers
+    .map((u) => String(u.push_token || '').trim())
+    .filter((t) => t.indexOf('ExponentPushToken[') === 0 || t.indexOf('ExpoPushToken[') === 0);
+
+  if (tokens.length === 0) return;
+
+  const messages = tokens.map((to) => ({
+    to: to,
+    sound: 'default',
+    priority: 'high',
+    channelId: 'alerts',
+    title: String(reminder.title || 'Adda Zone Picnic'),
+    body: String(reminder.message || 'Tap to view alert'),
+    data: {
+      picnic_id: reminder.picnic_id || '',
+      group_id: reminder.group_id || '',
+      type: reminder.type || 'meetup',
+    },
+  }));
+
+  UrlFetchApp.fetch('https://exp.host/--/api/v2/push/send', {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(messages),
+    muteHttpExceptions: true,
+  });
+}
+
 function getOrCreateSheet_(ss, name, headers) {
   let sheet = ss.getSheetByName(name);
   if (!sheet) {
     sheet = ss.insertSheet(name);
     sheet.appendRow(headers);
     sheet.setFrozenRows(1);
+    return sheet;
+  }
+  // Auto-append any newly added columns (e.g. push_token) without losing existing rows
+  const lastCol = sheet.getLastColumn();
+  if (lastCol > 0) {
+    const existing = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(String);
+    headers.forEach((h) => {
+      if (existing.indexOf(h) === -1) {
+        sheet.getRange(1, sheet.getLastColumn() + 1).setValue(h);
+      }
+    });
   }
   return sheet;
 }

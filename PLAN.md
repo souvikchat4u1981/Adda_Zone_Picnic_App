@@ -44,7 +44,7 @@ Prottek tab ekta table:
 
 | Tab Name | Key Columns |
 | :--- | :--- |
-| `Users` | `id`, `name`, `family_name`, `email`, `phone`, `role` (`admin`/`member`), `default_adults`, `default_kids`, `created_at` |
+| `Users` | `id`, `name`, `family_name`, `email`, `phone`, `role` (`admin`/`member`), `default_adults`, `default_kids`, `pin`, `push_token`, `created_at` |
 | `Picnics` | `id`, `year`, `event_type` (`picnic`/`trip`/`dinner`/`movie`/`sports`/`birthday`/`adda`/`other`), `title`, `event_date`, `meet_time`, `spot_name`, `map_url`, `status` (`planning`/`confirmed`/`completed`), `kid_share_ratio`, `drive_folder_id`, `cover_file_id`, `cover_url`, `notes`, `created_by` |
 | `RSVPs` | `id`, `picnic_id`, `user_id`, `status` (`going`/`maybe`/`not_going`), `adults_count`, `kids_count`, `guests_count`, `updated_at` |
 | `Expenses` | `id`, `picnic_id`, `title`, `category`, `total_amount`, `split_type` (`equal_family`/`per_head`/`adults_only`/`custom`/`selected`), `receipt_url`, `date`, `notes`, `created_by`, `created_at` |
@@ -125,6 +125,18 @@ Prottek tab ekta table:
   - **Direct Phone Call** (`tel:` dialer)
   - **WhatsApp Direct Message** (`wa.me` link)
   - **In-app Nudge / Ping** (`"Kothay achis?"`, `"Eshe gechi"`, `"5 mins wait kor"`, custom text) stored with `target_user_id` in `Reminders` tab.
+
+### F. Remote Push Notifications (Future Phase — Expo Push + FCM V1, ₹0 Free)
+- **Goal:** Phone lock ba app bondho thakleo `Ping` / `Call All` / Event Reminder-e **sound + lock-screen notification** bajbe.
+- **Cost:** ₹0 (Firebase FCM free + Expo Push `exp.host` free + Apps Script `UrlFetchApp` free).
+- **One-Time Setup:**
+  1. Firebase project create kore Android app (`com.addazone.picnic`) add → `google-services.json` download → `mobile/google-services.json` e rakho.
+  2. Firebase **Service accounts → Generate new private key** (JSON).
+  3. Run `npx eas-cli credentials` → Android → **Push Notifications (FCM V1)** → JSON key upload.
+  4. `app.json` e `"googleServicesFile": "./google-services.json"` add.
+  5. `Users` tab-e `push_token` column add + app login-e Expo Push Token Sheet-e save.
+  6. `Code.gs` e `Ping` / `Call All` save hole `UrlFetchApp.fetch('https://exp.host/--/api/v2/push/send', ...)` trigger.
+  7. Standalone APK build kore test (remote Android push Expo Go-te chole na).
 
 ---
 
