@@ -1,0 +1,1164 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+
+import { DEFAULT_WORKSPACE } from '@/constants/config';
+import { createEmptyDb, DEMO_DB } from '@/lib/demoData';
+import { fetchBootstrap, postDriveAction } from '@/lib/driveApi';
+import { computeSplits, round2 } from '@/lib/expenseEngine';
+import { registerForExpoPushToken } from '@/lib/notifications';
+import type {
+  ActivityItem,
+  DatabaseSnapshot,
+  Expense,
+  ExpensePayer,
+  ExpenseSplit,
+  GroupMessage,
+  LiveLocation,
+  Message,
+  Photo,
+  Picnic,
+  Poll,
+  RSVP,
+  ReminderItem,
+  Settlement,
+  SubGroup,
+  SubGroupCategory,
+  SyncConfig,
+  User,
+  Workspace,
+} from '@/types/models';
+
+const STORAGE_DB_PREFIX = '@adda_zone_db_ws_v2_';
+const STORAGE_USER_KEY = '@adda_zone_user_id_v2';
+const STORAGE_SYNC_KEY = '@adda_zone_sync_config_v2';
+const STORAGE_WORKSPACES_KEY = '@adda_zone_workspaces_v2';
+const STORAGE_ACTIVE_WS_KEY = '@adda_zone_active_ws_v2';
+
+const makeId = (prefix: string) =>
+  `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+interface AppContextValue {
+  ready: boolean;
+  syncing: boolean;
+  lastError: string | null;
+  db: DatabaseSnapshot;
+  currentUser: User | null;
+  syncConfig: SyncConfig;
+  workspaces: Workspace[];
+  activeWorkspace: Workspace;
+  isConnected: boolean;
+  addWorkspace: (ws: Omit<Workspace, 'id' | 'lastSyncedAt'>) => Promise<Workspace>;
+  switchWorkspace: (workspaceId: string) => Promise<void>;
+  removeWorkspace: (workspaceId: string) => Promise<void>;
+  clearDemoData: () => Promise<void>;
+  loginAs: (userId: string) => Promise<void>;
+  logout: () => Promise<void>;
+  registerUser: (user: Omit<User, 'id' | 'created_at'>) => Promise<User>;
+  updateUser: (id: string, patch: Partial<Omit<User, 'id' | 'created_at'>>) => Promise<void>;
+  deleteUser: (id: string) => Promise<void>;
+  saveSyncConfig: (config: SyncConfig) => Promise<void>;
+  saveDriveSettings: (settings: Record<string, string>) => Promise<void>;
+  getSetting: (key: string, fallback?: string) => string;
+  refreshFromDrive: () => Promise<void>;
+  createPicnic: (picnic: Omit<Picnic, 'id' | 'created_at' | 'drive_folder_id' | 'cover_file_id'>) => Promise<Picnic>;
+  updatePicnic: (id: string, patch: Partial<Picnic>) => Promise<void>;
+  deletePicnic: (id: string) => Promise<void>;
+  saveRsvp: (rsvp: Omit<RSVP, 'id' | 'updated_at'>) => Promise<void>;
+  addExpense: (
+    expense: Omit<Expense, 'id' | 'created_at'>,
+    payers: Array<{ user_id: string; amount_paid: number }>,
+    splits: Array<{ user_id: string; share_amount: number }>
+  ) => Promise<void>;
+  deleteExpense: (expenseId: string) => Promise<void>;
+  recalculateExpenseSplits: (expenseId: string) => Promise<void>;
+  recalculateAllPicnicSplits: (picnicId: string) => Promise<void>;
+  addSettlement: (settlement: Omit<Settlement, 'id' | 'paid_at' | 'confirmed_at'>) => Promise<void>;
+  confirmSettlement: (settlementId: string) => Promise<void>;
+  uploadPhoto: (params: {
+    picnic_id: string;
+    type: 'cover' | 'spot' | 'gallery';
+    base64: string;
+    localUri: string;
+    fileName: string;
+    mimeType: string;
+    caption?: string;
+  }) => Promise<Photo>;
+  sendMessage: (picnic_id: string, text: string, is_pinned?: boolean) => Promise<void>;
+  togglePinMessage: (messageId: string) => Promise<void>;
+  createPoll: (picnic_id: string, question: string, options: string[]) => Promise<void>;
+  votePoll: (pollId: string, optionIndex: number) => Promise<void>;
+  addActivity: (item: Omit<ActivityItem, 'id' | 'created_at'>) => Promise<void>;
+  toggleActivityStatus: (activityId: string) => Promise<void>;
+  deleteActivity: (activityId: string) => Promise<void>;
+  addReminder: (item: Omit<ReminderItem, 'id' | 'created_at'>) => Promise<void>;
+  deleteReminder: (reminderId: string) => Promise<void>;
+  updateMyLocation: (params: {
+    picnic_id?: string;
+    group_id?: string;
+    lat: number;
+    lng: number;
+    accuracy: number;
+    status_note?: string;
+  }) => Promise<void>;
+  stopSharingLocation: () => Promise<void>;
+  createSubGroup: (params: {
+    name: string;
+    category: SubGroupCategory;
+    emoji: string;
+    description: string;
+    memberIds: string[];
+  }) => Promise<SubGroup>;
+  toggleGroupMember: (groupId: string, userId: string) => Promise<void>;
+  sendGroupMessage: (groupId: string, text: string) => Promise<void>;
+  pingUser: (targetUserId: string, message: string, picnicId?: string, groupId?: string) => Promise<void>;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+export function AppProvider({ children }: { children: React.ReactNode }) {
+  const [ready, setReady] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [db, setDb] = useState<DatabaseSnapshot>(DEMO_DB);
+  const [userId, setUserId] = useState<string | null>(null);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([DEFAULT_WORKSPACE]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(DEFAULT_WORKSPACE.id);
+  const [syncConfig, setSyncConfig] = useState<SyncConfig>({
+    scriptUrl: DEFAULT_WORKSPACE.scriptUrl,
+    apiKey: DEFAULT_WORKSPACE.apiKey,
+  });
+
+  const activeWorkspace =
+    workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? DEFAULT_WORKSPACE;
+  const isConnected = Boolean(syncConfig.scriptUrl.trim());
+  const currentUser = db.Users.find((u) => u.id === userId) ?? null;
+
+  const persistDb = useCallback(
+    async (next: DatabaseSnapshot, wsId?: string) => {
+      const targetWs = wsId ?? activeWorkspaceId;
+      setDb(next);
+      await AsyncStorage.setItem(`${STORAGE_DB_PREFIX}${targetWs}`, JSON.stringify(next));
+    },
+    [activeWorkspaceId]
+  );
+
+  const persistWorkspaces = useCallback(async (next: Workspace[]) => {
+    setWorkspaces(next);
+    await AsyncStorage.setItem(STORAGE_WORKSPACES_KEY, JSON.stringify(next));
+  }, []);
+
+  const refreshFromDriveWithConfig = useCallback(
+    async (cfg: SyncConfig, wsId?: string) => {
+      if (!cfg.scriptUrl.trim()) return;
+      setSyncing(true);
+      setLastError(null);
+      try {
+        const remote = await fetchBootstrap(cfg);
+        await persistDb(remote, wsId);
+        const targetWs = wsId ?? activeWorkspaceId;
+        setWorkspaces((prev) => {
+          const updated = prev.map((w) =>
+            w.id === targetWs ? { ...w, lastSyncedAt: new Date().toISOString() } : w
+          );
+          AsyncStorage.setItem(STORAGE_WORKSPACES_KEY, JSON.stringify(updated));
+          return updated;
+        });
+      } catch (err) {
+        setLastError(err instanceof Error ? err.message : 'Sync failed');
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [activeWorkspaceId, persistDb]
+  );
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [rawWs, rawActiveWs, rawUser, rawCfg] = await Promise.all([
+          AsyncStorage.getItem(STORAGE_WORKSPACES_KEY),
+          AsyncStorage.getItem(STORAGE_ACTIVE_WS_KEY),
+          AsyncStorage.getItem(STORAGE_USER_KEY),
+          AsyncStorage.getItem(STORAGE_SYNC_KEY),
+        ]);
+        const loadedWs: Workspace[] = rawWs ? JSON.parse(rawWs) : [DEFAULT_WORKSPACE];
+        const loadedActiveId = rawActiveWs || loadedWs[0]?.id || DEFAULT_WORKSPACE.id;
+        setWorkspaces(loadedWs);
+        setActiveWorkspaceId(loadedActiveId);
+
+        const rawWsDb = await AsyncStorage.getItem(`${STORAGE_DB_PREFIX}${loadedActiveId}`);
+        if (rawWsDb) {
+          setDb(JSON.parse(rawWsDb));
+        } else if (loadedActiveId === DEFAULT_WORKSPACE.id) {
+          setDb(DEMO_DB);
+        } else {
+          setDb(createEmptyDb(loadedWs.find((w) => w.id === loadedActiveId)?.name));
+        }
+
+        if (rawUser) setUserId(rawUser);
+
+        const activeWsObj = loadedWs.find((w) => w.id === loadedActiveId) ?? DEFAULT_WORKSPACE;
+        const parsedCfg: SyncConfig = rawCfg
+          ? JSON.parse(rawCfg)
+          : { scriptUrl: activeWsObj.scriptUrl, apiKey: activeWsObj.apiKey };
+        setSyncConfig(parsedCfg);
+        if (parsedCfg.scriptUrl) {
+          refreshFromDriveWithConfig(parsedCfg, loadedActiveId);
+        }
+      } finally {
+        setReady(true);
+      }
+    })();
+  }, [refreshFromDriveWithConfig]);
+
+  const refreshFromDrive = useCallback(
+    () => refreshFromDriveWithConfig(syncConfig),
+    [refreshFromDriveWithConfig, syncConfig]
+  );
+
+  const loginAs = useCallback(async (id: string) => {
+    setUserId(id);
+    await AsyncStorage.setItem(STORAGE_USER_KEY, id);
+  }, []);
+
+  const logout = useCallback(async () => {
+    setUserId(null);
+    await AsyncStorage.removeItem(STORAGE_USER_KEY);
+  }, []);
+
+  const saveSyncConfig = useCallback(
+    async (cfg: SyncConfig) => {
+      setSyncConfig(cfg);
+      await AsyncStorage.setItem(STORAGE_SYNC_KEY, JSON.stringify(cfg));
+      const updatedWs = workspaces.map((w) =>
+        w.id === activeWorkspaceId
+          ? { ...w, scriptUrl: cfg.scriptUrl, apiKey: cfg.apiKey }
+          : w
+      );
+      await persistWorkspaces(updatedWs);
+      if (cfg.scriptUrl.trim()) {
+        await refreshFromDriveWithConfig(cfg, activeWorkspaceId);
+      }
+    },
+    [activeWorkspaceId, persistWorkspaces, refreshFromDriveWithConfig, workspaces]
+  );
+
+  const switchWorkspace = useCallback(
+    async (workspaceId: string) => {
+      const target = workspaces.find((w) => w.id === workspaceId);
+      if (!target) return;
+      setActiveWorkspaceId(workspaceId);
+      await AsyncStorage.setItem(STORAGE_ACTIVE_WS_KEY, workspaceId);
+
+      const nextCfg: SyncConfig = { scriptUrl: target.scriptUrl, apiKey: target.apiKey };
+      setSyncConfig(nextCfg);
+      await AsyncStorage.setItem(STORAGE_SYNC_KEY, JSON.stringify(nextCfg));
+
+      const rawWsDb = await AsyncStorage.getItem(`${STORAGE_DB_PREFIX}${workspaceId}`);
+      if (rawWsDb) {
+        setDb(JSON.parse(rawWsDb));
+      } else {
+        setDb(workspaceId === DEFAULT_WORKSPACE.id ? DEMO_DB : createEmptyDb(target.name));
+      }
+
+      if (nextCfg.scriptUrl.trim()) {
+        await refreshFromDriveWithConfig(nextCfg, workspaceId);
+      }
+    },
+    [refreshFromDriveWithConfig, workspaces]
+  );
+
+  const addWorkspace = useCallback(
+    async (input: Omit<Workspace, 'id' | 'lastSyncedAt'>): Promise<Workspace> => {
+      const ws: Workspace = {
+        ...input,
+        id: makeId('ws'),
+        lastSyncedAt: '',
+      };
+      const nextList = [...workspaces, ws];
+      await persistWorkspaces(nextList);
+      await AsyncStorage.setItem(
+        `${STORAGE_DB_PREFIX}${ws.id}`,
+        JSON.stringify(createEmptyDb(ws.name))
+      );
+      setActiveWorkspaceId(ws.id);
+      await AsyncStorage.setItem(STORAGE_ACTIVE_WS_KEY, ws.id);
+      const nextCfg: SyncConfig = { scriptUrl: ws.scriptUrl, apiKey: ws.apiKey };
+      setSyncConfig(nextCfg);
+      await AsyncStorage.setItem(STORAGE_SYNC_KEY, JSON.stringify(nextCfg));
+      setDb(createEmptyDb(ws.name));
+      if (nextCfg.scriptUrl.trim()) {
+        await refreshFromDriveWithConfig(nextCfg, ws.id);
+      }
+      return ws;
+    },
+    [persistWorkspaces, refreshFromDriveWithConfig, workspaces]
+  );
+
+  const removeWorkspace = useCallback(
+    async (workspaceId: string) => {
+      if (workspaceId === DEFAULT_WORKSPACE.id) return;
+      const nextList = workspaces.filter((w) => w.id !== workspaceId);
+      await persistWorkspaces(nextList);
+      if (activeWorkspaceId === workspaceId) {
+        await switchWorkspace(nextList[0]?.id || DEFAULT_WORKSPACE.id);
+      }
+    },
+    [activeWorkspaceId, persistWorkspaces, switchWorkspace, workspaces]
+  );
+
+  const clearDemoData = useCallback(async () => {
+    await persistDb(createEmptyDb(activeWorkspace.name), activeWorkspaceId);
+  }, [activeWorkspace.name, activeWorkspaceId, persistDb]);
+
+  const getSetting = useCallback(
+    (key: string, fallback = '') => {
+      const row = db.Settings?.find((s) => s.key === key);
+      return row?.value ?? fallback;
+    },
+    [db.Settings]
+  );
+
+  const saveDriveSettings = useCallback(
+    async (settings: Record<string, string>) => {
+      const now = new Date().toISOString();
+      const nextSettings = [...(db.Settings || [])];
+      Object.entries(settings).forEach(([key, value]) => {
+        const idx = nextSettings.findIndex((s) => s.key === key);
+        if (idx >= 0) {
+          nextSettings[idx] = { key, value, updated_at: now };
+        } else {
+          nextSettings.push({ key, value, updated_at: now });
+        }
+      });
+      await persistDb({ ...db, Settings: nextSettings });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'saveSettings', settings });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const registerUser = useCallback(
+    async (input: Omit<User, 'id' | 'created_at'>): Promise<User> => {
+      const role = db.Users.length === 0 ? 'admin' : input.role;
+      const user: User = {
+        ...input,
+        role,
+        id: makeId('u'),
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Users: [...db.Users, user] });
+      if (!userId) {
+        await loginAs(user.id);
+      }
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Users', row: user });
+      }
+      return user;
+    },
+    [db, isConnected, loginAs, persistDb, syncConfig, userId]
+  );
+
+  const updateUser = useCallback(
+    async (id: string, patch: Partial<Omit<User, 'id' | 'created_at'>>) => {
+      const nextUsers = db.Users.map((u) => (u.id === id ? { ...u, ...patch } : u));
+      await persistDb({ ...db, Users: nextUsers });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'update', table: 'Users', id, patch });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const deleteUser = useCallback(
+    async (id: string) => {
+      await persistDb({
+        ...db,
+        Users: db.Users.filter((u) => u.id !== id),
+        RSVPs: db.RSVPs.filter((r) => r.user_id !== id),
+      });
+      if (userId === id) {
+        await logout();
+      }
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'delete', table: 'Users', id });
+      }
+    },
+    [db, isConnected, logout, persistDb, syncConfig, userId]
+  );
+
+  // Auto-register Expo Push Token when a user logs in (remote lock-screen alerts)
+  useEffect(() => {
+    if (!currentUser || !isConnected) return;
+    let active = true;
+    (async () => {
+      const token = await registerForExpoPushToken();
+      if (!active || !token) return;
+      if (String(currentUser.push_token || '') === token) return;
+      await updateUser(currentUser.id, { push_token: token });
+    })();
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.id, isConnected]);
+
+  const createPicnic = useCallback(
+    async (
+      input: Omit<Picnic, 'id' | 'created_at' | 'drive_folder_id' | 'cover_file_id'>
+    ): Promise<Picnic> => {
+      let picnic: Picnic = {
+        ...input,
+        id: makeId('p'),
+        drive_folder_id: '',
+        cover_file_id: '',
+        created_at: new Date().toISOString(),
+      };
+      if (isConnected) {
+        const saved = await postDriveAction<Picnic>(syncConfig, {
+          action: 'createPicnic',
+          picnic,
+        });
+        picnic = saved;
+      }
+      await persistDb({ ...db, Picnics: [picnic, ...db.Picnics] });
+      return picnic;
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const updatePicnic = useCallback(
+    async (id: string, patch: Partial<Picnic>) => {
+      const next = db.Picnics.map((p) => (p.id === id ? { ...p, ...patch } : p));
+      await persistDb({ ...db, Picnics: next });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'update', table: 'Picnics', id, patch });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const deletePicnic = useCallback(
+    async (id: string) => {
+      await persistDb({
+        ...db,
+        Picnics: db.Picnics.filter((p) => p.id !== id),
+        RSVPs: db.RSVPs.filter((r) => r.picnic_id !== id),
+        Expenses: db.Expenses.filter((e) => e.picnic_id !== id),
+        Expense_Payers: db.Expense_Payers.filter((e) => e.picnic_id !== id),
+        Expense_Splits: db.Expense_Splits.filter((e) => e.picnic_id !== id),
+        Settlements: db.Settlements.filter((s) => s.picnic_id !== id),
+        Photos: db.Photos.filter((p) => p.picnic_id !== id),
+        Messages: db.Messages.filter((m) => m.picnic_id !== id),
+        Polls: db.Polls.filter((pl) => pl.picnic_id !== id),
+        Activities: db.Activities.filter((a) => a.picnic_id !== id),
+        Reminders: db.Reminders.filter((r) => r.picnic_id !== id),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'delete', table: 'Picnics', id });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const saveRsvp = useCallback(
+    async (input: Omit<RSVP, 'id' | 'updated_at'>) => {
+      const existing = db.RSVPs.find(
+        (r) => r.picnic_id === input.picnic_id && r.user_id === input.user_id
+      );
+      const row: RSVP = {
+        ...input,
+        id: existing?.id ?? makeId('r'),
+        updated_at: new Date().toISOString(),
+      };
+      const nextRsvps = existing
+        ? db.RSVPs.map((r) => (r.id === existing.id ? row : r))
+        : [...db.RSVPs, row];
+
+      // Auto re-split non-custom expenses for this picnic using updated headcount & all going members
+      const picnic = db.Picnics.find((p) => p.id === input.picnic_id);
+      const picnicRsvps = nextRsvps.filter((r) => r.picnic_id === input.picnic_id);
+      const goingIds = db.Users.filter((u) => {
+        const r = picnicRsvps.find((x) => x.user_id === u.id);
+        return r && r.status === 'going';
+      }).map((u) => u.id);
+      const memberIds = goingIds.length > 0 ? goingIds : db.Users.map((u) => u.id);
+
+      const targetExpenses = db.Expenses.filter(
+        (e) =>
+          e.picnic_id === input.picnic_id &&
+          e.split_type !== 'custom' &&
+          e.split_type !== 'selected'
+      );
+      const updatedIds = new Set(targetExpenses.map((e) => e.id));
+      const newSplits: ExpenseSplit[] = [];
+      targetExpenses.forEach((exp) => {
+        const computed = computeSplits({
+          totalAmount: Number(exp.total_amount || 0),
+          splitType: exp.split_type,
+          memberIds,
+          rsvps: picnicRsvps,
+          kidShareRatio: picnic?.kid_share_ratio ?? 0.5,
+        });
+        computed.forEach((s) => {
+          newSplits.push({
+            id: makeId('es'),
+            expense_id: exp.id,
+            picnic_id: input.picnic_id,
+            user_id: s.user_id,
+            share_amount: round2(s.share_amount),
+          });
+        });
+      });
+
+      await persistDb({
+        ...db,
+        RSVPs: nextRsvps,
+        Expense_Splits:
+          targetExpenses.length > 0
+            ? [...db.Expense_Splits.filter((s) => !updatedIds.has(s.expense_id)), ...newSplits]
+            : db.Expense_Splits,
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, {
+          action: 'upsert',
+          table: 'RSVPs',
+          row,
+          matchKeys: ['picnic_id', 'user_id'],
+        });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const addExpense = useCallback(
+    async (
+      expenseInput: Omit<Expense, 'id' | 'created_at'>,
+      payersInput: Array<{ user_id: string; amount_paid: number }>,
+      splitsInput: Array<{ user_id: string; share_amount: number }>
+    ) => {
+      const expenseId = makeId('e');
+      const expense: Expense = {
+        ...expenseInput,
+        id: expenseId,
+        created_at: new Date().toISOString(),
+      };
+      const payers: ExpensePayer[] = payersInput.map((p) => ({
+        id: makeId('ep'),
+        expense_id: expenseId,
+        picnic_id: expense.picnic_id,
+        user_id: p.user_id,
+        amount_paid: p.amount_paid,
+      }));
+      const splits: ExpenseSplit[] = splitsInput.map((s) => ({
+        id: makeId('es'),
+        expense_id: expenseId,
+        picnic_id: expense.picnic_id,
+        user_id: s.user_id,
+        share_amount: s.share_amount,
+      }));
+      await persistDb({
+        ...db,
+        Expenses: [expense, ...db.Expenses],
+        Expense_Payers: [...db.Expense_Payers, ...payers],
+        Expense_Splits: [...db.Expense_Splits, ...splits],
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'addExpense', expense, payers, splits });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const deleteExpense = useCallback(
+    async (expenseId: string) => {
+      await persistDb({
+        ...db,
+        Expenses: db.Expenses.filter((e) => e.id !== expenseId),
+        Expense_Payers: db.Expense_Payers.filter((p) => p.expense_id !== expenseId),
+        Expense_Splits: db.Expense_Splits.filter((s) => s.expense_id !== expenseId),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const recalculateExpenseSplits = useCallback(
+    async (expenseId: string) => {
+      const expense = db.Expenses.find((e) => e.id === expenseId);
+      if (!expense || expense.split_type === 'custom' || expense.split_type === 'selected') return;
+      const picnic = db.Picnics.find((p) => p.id === expense.picnic_id);
+      const rsvps = db.RSVPs.filter((r) => r.picnic_id === expense.picnic_id);
+      const payers = db.Expense_Payers.filter((p) => p.expense_id === expenseId);
+
+      const newSplitsRaw = computeSplits({
+        totalAmount: Number(expense.total_amount || 0),
+        splitType: expense.split_type,
+        memberIds: db.Users.map((u) => u.id),
+        rsvps,
+        kidShareRatio: picnic?.kid_share_ratio ?? 0.5,
+      });
+
+      const newSplits: ExpenseSplit[] = newSplitsRaw.map((s) => ({
+        id: makeId('es'),
+        expense_id: expenseId,
+        picnic_id: expense.picnic_id,
+        user_id: s.user_id,
+        share_amount: round2(s.share_amount),
+      }));
+
+      await persistDb({
+        ...db,
+        Expense_Splits: [
+          ...db.Expense_Splits.filter((s) => s.expense_id !== expenseId),
+          ...newSplits,
+        ],
+      });
+
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId });
+        await postDriveAction(syncConfig, {
+          action: 'addExpense',
+          expense,
+          payers: payers.map((p) => ({ user_id: p.user_id, amount_paid: p.amount_paid })),
+          splits: newSplitsRaw,
+        });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const recalculateAllPicnicSplits = useCallback(
+    async (picnicId: string) => {
+      const picnic = db.Picnics.find((p) => p.id === picnicId);
+      const rsvps = db.RSVPs.filter((r) => r.picnic_id === picnicId);
+      const allUsers = db.Users.map((u) => u.id);
+      const targetExpenses = db.Expenses.filter(
+        (e) => e.picnic_id === picnicId && e.split_type !== 'custom' && e.split_type !== 'selected'
+      );
+      if (targetExpenses.length === 0) return;
+
+      const updatedIds = new Set(targetExpenses.map((e) => e.id));
+      const newSplits: ExpenseSplit[] = [];
+
+      for (const expense of targetExpenses) {
+        const computed = computeSplits({
+          totalAmount: Number(expense.total_amount || 0),
+          splitType: expense.split_type,
+          memberIds: allUsers,
+          rsvps,
+          kidShareRatio: picnic?.kid_share_ratio ?? 0.5,
+        });
+        computed.forEach((s) => {
+          newSplits.push({
+            id: makeId('es'),
+            expense_id: expense.id,
+            picnic_id: picnicId,
+            user_id: s.user_id,
+            share_amount: round2(s.share_amount),
+          });
+        });
+
+        if (isConnected) {
+          const payers = db.Expense_Payers.filter((p) => p.expense_id === expense.id);
+          await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId: expense.id });
+          await postDriveAction(syncConfig, {
+            action: 'addExpense',
+            expense,
+            payers: payers.map((p) => ({ user_id: p.user_id, amount_paid: p.amount_paid })),
+            splits: computed,
+          });
+        }
+      }
+
+      await persistDb({
+        ...db,
+        Expense_Splits: [
+          ...db.Expense_Splits.filter((s) => !updatedIds.has(s.expense_id)),
+          ...newSplits,
+        ],
+      });
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const addSettlement = useCallback(
+    async (input: Omit<Settlement, 'id' | 'paid_at' | 'confirmed_at'>) => {
+      const row: Settlement = {
+        ...input,
+        id: makeId('st'),
+        paid_at: new Date().toISOString(),
+        confirmed_at: input.status === 'confirmed' ? new Date().toISOString() : '',
+      };
+      await persistDb({ ...db, Settlements: [row, ...db.Settlements] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Settlements', row });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const confirmSettlement = useCallback(
+    async (settlementId: string) => {
+      const patch = { status: 'confirmed' as const, confirmed_at: new Date().toISOString() };
+      await persistDb({
+        ...db,
+        Settlements: db.Settlements.map((s) => (s.id === settlementId ? { ...s, ...patch } : s)),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, {
+          action: 'update',
+          table: 'Settlements',
+          id: settlementId,
+          patch,
+        });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const uploadPhoto = useCallback(
+    async (params: {
+      picnic_id: string;
+      type: 'cover' | 'spot' | 'gallery';
+      base64: string;
+      localUri: string;
+      fileName: string;
+      mimeType: string;
+      caption?: string;
+    }): Promise<Photo> => {
+      if (isConnected) {
+        const saved = await postDriveAction<Photo>(syncConfig, {
+          action: 'uploadPhoto',
+          picnic_id: params.picnic_id,
+          type: params.type,
+          fileName: params.fileName,
+          mimeType: params.mimeType,
+          base64: params.base64,
+          caption: params.caption || '',
+          uploaded_by: currentUser?.id || '',
+        });
+        const nextPicnics =
+          params.type === 'cover'
+            ? db.Picnics.map((p) =>
+                p.id === params.picnic_id
+                  ? { ...p, cover_file_id: saved.drive_file_id, cover_url: saved.thumb_url }
+                  : p
+              )
+            : db.Picnics;
+        await persistDb({ ...db, Picnics: nextPicnics, Photos: [saved, ...db.Photos] });
+        return saved;
+      }
+
+      const localPhoto: Photo = {
+        id: makeId('ph'),
+        picnic_id: params.picnic_id,
+        type: params.type,
+        drive_file_id: '',
+        url: params.localUri,
+        thumb_url: params.localUri,
+        caption: params.caption || '',
+        uploaded_by: currentUser?.id || '',
+        uploaded_at: new Date().toISOString(),
+      };
+      const nextPicnics =
+        params.type === 'cover'
+          ? db.Picnics.map((p) =>
+              p.id === params.picnic_id ? { ...p, cover_url: params.localUri } : p
+            )
+          : db.Picnics;
+      await persistDb({ ...db, Picnics: nextPicnics, Photos: [localPhoto, ...db.Photos] });
+      return localPhoto;
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  const sendMessage = useCallback(
+    async (picnic_id: string, text: string, is_pinned = false) => {
+      const msg: Message = {
+        id: makeId('m'),
+        picnic_id,
+        sender_id: currentUser?.id || 'u1',
+        text: text.trim(),
+        image_url: '',
+        reply_to_id: '',
+        is_pinned,
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Messages: [...db.Messages, msg] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Messages', row: msg });
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  const togglePinMessage = useCallback(
+    async (messageId: string) => {
+      const target = db.Messages.find((m) => m.id === messageId);
+      if (!target) return;
+      const is_pinned = !target.is_pinned;
+      await persistDb({
+        ...db,
+        Messages: db.Messages.map((m) => (m.id === messageId ? { ...m, is_pinned } : m)),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, {
+          action: 'update',
+          table: 'Messages',
+          id: messageId,
+          patch: { is_pinned },
+        });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const createPoll = useCallback(
+    async (picnic_id: string, question: string, options: string[]) => {
+      const poll: Poll = {
+        id: makeId('pl'),
+        picnic_id,
+        question: question.trim(),
+        options_json: JSON.stringify(options),
+        votes_json: JSON.stringify({}),
+        created_by: currentUser?.id || 'u1',
+        is_closed: false,
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Polls: [poll, ...db.Polls] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Polls', row: poll });
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  const votePoll = useCallback(
+    async (pollId: string, optionIndex: number) => {
+      const uid = currentUser?.id || 'u1';
+      const target = db.Polls.find((p) => p.id === pollId);
+      if (!target) return;
+      const votes = JSON.parse(target.votes_json || '{}');
+      votes[uid] = optionIndex;
+      const votes_json = JSON.stringify(votes);
+      await persistDb({
+        ...db,
+        Polls: db.Polls.map((p) => (p.id === pollId ? { ...p, votes_json } : p)),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, {
+          action: 'update',
+          table: 'Polls',
+          id: pollId,
+          patch: { votes_json },
+        });
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  const addActivity = useCallback(
+    async (input: Omit<ActivityItem, 'id' | 'created_at'>) => {
+      const row: ActivityItem = {
+        ...input,
+        id: makeId('act'),
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Activities: [...db.Activities, row] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Activities', row });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const toggleActivityStatus = useCallback(
+    async (activityId: string) => {
+      const target = db.Activities.find((a) => a.id === activityId);
+      if (!target) return;
+      const status = target.status === 'done' ? 'planned' : 'done';
+      await persistDb({
+        ...db,
+        Activities: db.Activities.map((a) => (a.id === activityId ? { ...a, status } : a)),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, {
+          action: 'update',
+          table: 'Activities',
+          id: activityId,
+          patch: { status },
+        });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const deleteActivity = useCallback(
+    async (activityId: string) => {
+      await persistDb({
+        ...db,
+        Activities: db.Activities.filter((a) => a.id !== activityId),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'delete', table: 'Activities', id: activityId });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const addReminder = useCallback(
+    async (input: Omit<ReminderItem, 'id' | 'created_at'>) => {
+      const row: ReminderItem = {
+        ...input,
+        id: makeId('rm'),
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Reminders: [row, ...db.Reminders] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Reminders', row });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const deleteReminder = useCallback(
+    async (reminderId: string) => {
+      await persistDb({
+        ...db,
+        Reminders: db.Reminders.filter((r) => r.id !== reminderId),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'delete', table: 'Reminders', id: reminderId });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const updateMyLocation = useCallback(
+    async (params: {
+      picnic_id?: string;
+      group_id?: string;
+      lat: number;
+      lng: number;
+      accuracy: number;
+      status_note?: string;
+    }) => {
+      const uid = currentUser?.id || 'u1';
+      const now = new Date().toISOString();
+      const expires = new Date(Date.now() + 6 * 3600 * 1000).toISOString();
+      const row: LiveLocation = {
+        id: `loc_${uid}`,
+        user_id: uid,
+        picnic_id: params.picnic_id || '',
+        group_id: params.group_id || '',
+        lat: params.lat,
+        lng: params.lng,
+        accuracy: params.accuracy,
+        status_note: params.status_note || '',
+        is_sharing: true,
+        expires_at: expires,
+        updated_at: now,
+      };
+      const list = db.Live_Locations || [];
+      const exists = list.some((l) => l.user_id === uid);
+      const next = exists ? list.map((l) => (l.user_id === uid ? row : l)) : [row, ...list];
+      await persistDb({ ...db, Live_Locations: next });
+      if (isConnected) {
+        await postDriveAction(syncConfig, {
+          action: 'upsert',
+          table: 'Live_Locations',
+          row,
+          matchKeys: ['user_id'],
+        });
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  const stopSharingLocation = useCallback(async () => {
+    const uid = currentUser?.id || 'u1';
+    const list = db.Live_Locations || [];
+    const target = list.find((l) => l.user_id === uid);
+    if (!target) return;
+    const updated: LiveLocation = { ...target, is_sharing: false, updated_at: new Date().toISOString() };
+    await persistDb({
+      ...db,
+      Live_Locations: list.map((l) => (l.user_id === uid ? updated : l)),
+    });
+    if (isConnected) {
+      await postDriveAction(syncConfig, {
+        action: 'update',
+        table: 'Live_Locations',
+        id: target.id,
+        patch: { is_sharing: false, updated_at: updated.updated_at },
+      });
+    }
+  }, [currentUser?.id, db, isConnected, persistDb, syncConfig]);
+
+  const createSubGroup = useCallback(
+    async (params: {
+      name: string;
+      category: SubGroupCategory;
+      emoji: string;
+      description: string;
+      memberIds: string[];
+    }): Promise<SubGroup> => {
+      const uid = currentUser?.id || 'u1';
+      const uniqueMembers = Array.from(new Set([uid, ...params.memberIds]));
+      const row: SubGroup = {
+        id: makeId('sg'),
+        name: params.name.trim(),
+        category: params.category,
+        emoji: params.emoji,
+        description: params.description.trim(),
+        member_ids_json: JSON.stringify(uniqueMembers),
+        created_by: uid,
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Sub_Groups: [row, ...(db.Sub_Groups || [])] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Sub_Groups', row });
+      }
+      return row;
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  const toggleGroupMember = useCallback(
+    async (groupId: string, memberUserId: string) => {
+      const target = (db.Sub_Groups || []).find((g) => g.id === groupId);
+      if (!target) return;
+      const currentIds: string[] = JSON.parse(target.member_ids_json || '[]');
+      const nextIds = currentIds.includes(memberUserId)
+        ? currentIds.filter((x) => x !== memberUserId)
+        : [...currentIds, memberUserId];
+      const member_ids_json = JSON.stringify(nextIds);
+      await persistDb({
+        ...db,
+        Sub_Groups: (db.Sub_Groups || []).map((g) =>
+          g.id === groupId ? { ...g, member_ids_json } : g
+        ),
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, {
+          action: 'update',
+          table: 'Sub_Groups',
+          id: groupId,
+          patch: { member_ids_json },
+        });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
+  const sendGroupMessage = useCallback(
+    async (groupId: string, text: string) => {
+      const row: GroupMessage = {
+        id: makeId('gm'),
+        group_id: groupId,
+        sender_id: currentUser?.id || 'u1',
+        text: text.trim(),
+        image_url: '',
+        is_pinned: false,
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Group_Messages: [...(db.Group_Messages || []), row] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Group_Messages', row });
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  const pingUser = useCallback(
+    async (targetUserId: string, message: string, picnicId = '', groupId = '') => {
+      const target = db.Users.find((u) => u.id === targetUserId);
+      const row: ReminderItem = {
+        id: makeId('ping'),
+        picnic_id: picnicId,
+        group_id: groupId,
+        type: 'direct_ping',
+        target_user_id: targetUserId,
+        title: `Ping to ${target?.name || 'Friend'}`,
+        message: message.trim(),
+        remind_at: new Date().toISOString(),
+        location: '',
+        map_url: '',
+        created_by: currentUser?.id || 'u1',
+        is_broadcast: false,
+        created_at: new Date().toISOString(),
+      };
+      await persistDb({ ...db, Reminders: [row, ...(db.Reminders || [])] });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'insert', table: 'Reminders', row });
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
+  return (
+    <AppContext.Provider
+      value={{
+        ready,
+        syncing,
+        lastError,
+        db,
+        currentUser,
+        syncConfig,
+        workspaces,
+        activeWorkspace,
+        isConnected,
+        addWorkspace,
+        switchWorkspace,
+        removeWorkspace,
+        clearDemoData,
+        loginAs,
+        logout,
+        registerUser,
+        updateUser,
+        deleteUser,
+        saveSyncConfig,
+        saveDriveSettings,
+        getSetting,
+        refreshFromDrive,
+        createPicnic,
+        updatePicnic,
+        deletePicnic,
+        saveRsvp,
+        addExpense,
+        deleteExpense,
+        recalculateExpenseSplits,
+        recalculateAllPicnicSplits,
+        addSettlement,
+        confirmSettlement,
+        uploadPhoto,
+        sendMessage,
+        togglePinMessage,
+        createPoll,
+        votePoll,
+        addActivity,
+        toggleActivityStatus,
+        deleteActivity,
+        addReminder,
+        deleteReminder,
+        updateMyLocation,
+        stopSharingLocation,
+        createSubGroup,
+        toggleGroupMember,
+        sendGroupMessage,
+        pingUser,
+      }}
+    >
+      {children}
+    </AppContext.Provider>
+  );
+}
+
+export function useApp(): AppContextValue {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+}

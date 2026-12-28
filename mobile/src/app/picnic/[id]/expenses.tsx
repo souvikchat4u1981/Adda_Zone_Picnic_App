@@ -1,0 +1,373 @@
+import { Ionicons } from '@expo/vector-icons';
+import { router, useLocalSearchParams } from 'expo-router';
+import React, { useState } from 'react';
+import {
+  Alert,
+  Pressable,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { useApp } from '@/context/AppContext';
+import { usePalette } from '@/hooks/usePalette';
+import { formatDisplayDate } from '@/lib/dateFormat';
+import {
+  computeBalances,
+  computeMinimumTransfers,
+  formatINR,
+} from '@/lib/expenseEngine';
+
+export default function ExpensesScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const c = usePalette();
+  const insets = useSafeAreaInsets();
+  const { db, deleteExpense, addSettlement, confirmSettlement, recalculateAllPicnicSplits, recalculateExpenseSplits } = useApp();
+  const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
+
+  const picnic = db.Picnics.find((p) => p.id === id);
+  const expenses = db.Expenses.filter((e) => e.picnic_id === id);
+  const payers = db.Expense_Payers.filter((p) => p.picnic_id === id);
+  const splits = db.Expense_Splits.filter((s) => s.picnic_id === id);
+  const settlements = db.Settlements.filter((s) => s.picnic_id === id);
+
+  const balances = computeBalances({ users: db.Users, payers, splits, settlements });
+  const transfers = computeMinimumTransfers(balances);
+  const totalSpent = expenses.reduce((a, e) => a + Number(e.total_amount || 0), 0);
+
+  const hasOutdatedSplit = expenses.some((e) => {
+    if (e.split_type === 'custom' || e.split_type === 'selected') return false;
+    const splitUsers = new Set(splits.filter((s) => s.expense_id === e.id).map((s) => s.user_id));
+    return db.Users.some((u) => !splitUsers.has(u.id));
+  });
+
+  const userName = (uid: string) => {
+    const u = db.Users.find((x) => x.id === uid);
+    return u?.name ?? 'Member';
+  };
+
+  const handleMarkPaid = async (fromUserId: string, toUserId: string, amount: number) => {
+    await addSettlement({
+      picnic_id: id,
+      from_user_id: fromUserId,
+      to_user_id: toUserId,
+      amount,
+      method: 'upi',
+      status: 'pending',
+      note: 'Marked via app',
+    });
+    Alert.alert('Recorded', 'Marked as paid. Receiver can confirm it below.');
+  };
+
+  const handleShareSummary = async () => {
+    const lines = [
+      `🧺 ${picnic?.title || 'Adda Zone Picnic'} — Expense Summary`,
+      `Total Spent: ${formatINR(totalSpent)}`,
+      '',
+      'Settlements (Minimum Transfers):',
+      ...(transfers.length > 0
+        ? transfers.map((t) => `• ${userName(t.fromUserId)} → ${userName(t.toUserId)}: ${formatINR(t.amount)}`)
+        : ['✅ Everything is settled!']),
+      '',
+      'Member Balances:',
+      ...balances.map((b) => `• ${b.name}: ${b.net >= 0 ? '+' : ''}${formatINR(b.net)} (Paid ${formatINR(b.paid)})`),
+    ];
+    await Share.share({ message: lines.join('\n') });
+  };
+
+  return (
+    <ScrollView
+      style={{ backgroundColor: c.bg }}
+      contentContainerStyle={[styles.container, { paddingBottom: Math.max(insets.bottom, 20) + 28 }]}
+    >
+      {/* Summary Header */}
+      <View style={[styles.summaryCard, { backgroundColor: c.primary }]}>
+        <Text style={{ color: '#FFEDD5', fontSize: 13, fontWeight: '600' }}>Total Spend</Text>
+        <Text style={{ color: '#FFFFFF', fontSize: 32, fontWeight: '800' }}>{formatINR(totalSpent)}</Text>
+        <Text style={{ color: '#FFEDD5', fontSize: 12 }}>
+          {expenses.length} expense{expenses.length !== 1 ? 's' : ''} · Kids ratio:{' '}
+          {picnic?.kid_share_ratio ?? 0.5}x
+        </Text>
+        <View style={[styles.row, { marginTop: 8 }]}>
+          <Pressable
+            onPress={() => router.push(`/picnic/${id}/add-expense`)}
+            style={[styles.heroBtn, { backgroundColor: '#FFFFFF' }]}
+          >
+            <Text style={{ color: c.primary, fontWeight: '800' }}>+ Add Expense</Text>
+          </Pressable>
+          <Pressable
+            onPress={handleShareSummary}
+            style={[styles.heroBtn, { backgroundColor: 'rgba(255,255,255,0.2)' }]}
+          >
+            <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Share WA ↗</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Alert when a new member was added after expenses existed */}
+      {hasOutdatedSplit && (
+        <Pressable
+          onPress={async () => {
+            await recalculateAllPicnicSplits(id);
+            Alert.alert('Updated!', 'All auto-split expenses now include every current member.');
+          }}
+          style={[
+            styles.card,
+            { backgroundColor: c.amberSoft, borderColor: c.amber, flexDirection: 'row', alignItems: 'center' },
+          ]}
+        >
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={{ color: c.amber, fontWeight: '800', fontSize: 13 }}>
+              New member not in existing splits
+            </Text>
+            <Text style={{ color: c.text, fontSize: 12 }}>
+              Tap here to re-split all expenses with all {db.Users.length} members.
+            </Text>
+          </View>
+          <Text style={{ color: c.amber, fontWeight: '800', fontSize: 13 }}>↻ Update</Text>
+        </Pressable>
+      )}
+
+      {/* Settle Up Suggestions */}
+      <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
+        <Text style={[styles.sectionTitle, { color: c.text }]}>Who Owes Whom</Text>
+        {transfers.length === 0 ? (
+          <Text style={{ color: c.green, fontWeight: '600' }}>✅ All settled up!</Text>
+        ) : (
+          transfers.map((t, idx) => (
+            <View key={idx} style={[styles.transferRow, { borderTopColor: c.border }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: c.text, fontWeight: '700', fontSize: 14 }}>
+                  {userName(t.fromUserId)} → {userName(t.toUserId)}
+                </Text>
+                <Text style={{ color: c.primary, fontWeight: '800', fontSize: 15 }}>
+                  {formatINR(t.amount)}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => handleMarkPaid(t.fromUserId, t.toUserId, t.amount)}
+                style={[styles.smallBtn, { backgroundColor: c.greenSoft }]}
+              >
+                <Text style={{ color: c.green, fontWeight: '700', fontSize: 12 }}>Mark Paid</Text>
+              </Pressable>
+            </View>
+          ))
+        )}
+      </View>
+
+      {/* Pending / Confirmed Settlements */}
+      {settlements.length > 0 && (
+        <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
+          <Text style={[styles.sectionTitle, { color: c.text }]}>Repayments Log</Text>
+          {settlements.map((s) => (
+            <View key={s.id} style={[styles.transferRow, { borderTopColor: c.border }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: c.text, fontWeight: '600', fontSize: 14 }}>
+                  {userName(s.from_user_id)} paid {userName(s.to_user_id)} ({formatINR(s.amount)})
+                </Text>
+                <Text style={{ color: c.textMuted, fontSize: 12 }}>
+                  {s.method.toUpperCase()} · {s.status.toUpperCase()}
+                </Text>
+              </View>
+              {s.status === 'pending' ? (
+                <Pressable
+                  onPress={() => confirmSettlement(s.id)}
+                  style={[styles.smallBtn, { backgroundColor: c.primarySoft }]}
+                >
+                  <Text style={{ color: c.primary, fontWeight: '700', fontSize: 12 }}>Confirm</Text>
+                </Pressable>
+              ) : (
+                <Ionicons name="checkmark-circle" size={22} color={c.green} />
+              )}
+            </View>
+          ))}
+        </View>
+      )}
+
+      {/* Member Balance Breakdown — Tap any member to see where they spent */}
+      <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+          <Text style={[styles.sectionTitle, { color: c.text }]}>
+            Balance Sheet ({balances.length}/{db.Users.length})
+          </Text>
+          <Pressable
+            onPress={async () => {
+              await recalculateAllPicnicSplits(id);
+              Alert.alert('Updated!', `Re-split all expenses across all ${db.Users.length} families.`);
+            }}
+            style={[styles.smallBtn, { backgroundColor: c.blueSoft }]}
+          >
+            <Text style={{ color: c.blue, fontWeight: '700', fontSize: 12 }}>↻ Re-split All</Text>
+          </Pressable>
+        </View>
+        <Text style={{ color: c.textMuted, fontSize: 11, marginTop: -6 }}>
+          Tap any person to see every expense they paid & their share.
+        </Text>
+        {balances.map((b) => {
+          const isOpen = expandedUserId === b.userId;
+          const paidItems = payers
+            .filter((p) => p.user_id === b.userId && Number(p.amount_paid) > 0)
+            .map((p) => ({
+              expense: expenses.find((e) => e.id === p.expense_id),
+              amount: Number(p.amount_paid),
+            }))
+            .filter((x) => x.expense);
+          const shareItems = splits
+            .filter((s) => s.user_id === b.userId && Number(s.share_amount) > 0)
+            .map((s) => ({
+              expense: expenses.find((e) => e.id === s.expense_id),
+              amount: Number(s.share_amount),
+            }))
+            .filter((x) => x.expense);
+
+          return (
+            <View key={b.userId} style={{ borderTopWidth: 1, borderTopColor: c.border, paddingTop: 10, gap: 8 }}>
+              <Pressable
+                onPress={() => setExpandedUserId(isOpen ? null : b.userId)}
+                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: c.text, fontWeight: '700' }}>
+                    {b.familyName} {isOpen ? '▲' : '▼'}
+                  </Text>
+                  <Text style={{ color: c.textMuted, fontSize: 12 }}>
+                    Paid {formatINR(b.paid)} · Share {formatINR(b.share)}
+                  </Text>
+                </View>
+                <Text
+                  style={{
+                    color: b.net > 0 ? c.green : b.net < 0 ? c.red : c.textMuted,
+                    fontWeight: '800',
+                    fontSize: 15,
+                  }}
+                >
+                  {b.net > 0 ? '+' : ''}
+                  {formatINR(b.net)}
+                </Text>
+              </Pressable>
+
+              {isOpen && (
+                <View style={{ backgroundColor: c.cardMuted, borderRadius: 12, padding: 10, gap: 6 }}>
+                  <Text style={{ color: c.green, fontWeight: '700', fontSize: 12 }}>
+                    Paid For ({paidItems.length}):
+                  </Text>
+                  {paidItems.length === 0 ? (
+                    <Text style={{ color: c.textMuted, fontSize: 12 }}>No payments yet</Text>
+                  ) : (
+                    paidItems.map((it, i) => (
+                      <View key={`p_${i}`} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                        <Text style={{ color: c.text, fontSize: 12, flex: 1 }}>
+                          • {it.expense?.title} ({it.expense?.category})
+                        </Text>
+                        <Text style={{ color: c.green, fontWeight: '700', fontSize: 12 }}>
+                          {formatINR(it.amount)}
+                        </Text>
+                      </View>
+                    ))
+                  )}
+
+                  <Text style={{ color: c.textSecondary, fontWeight: '700', fontSize: 12, marginTop: 4 }}>
+                    Share Breakdown ({shareItems.length}):
+                  </Text>
+                  {shareItems.length === 0 ? (
+                    <Text style={{ color: c.textMuted, fontSize: 12 }}>No shares yet</Text>
+                  ) : (
+                    shareItems.map((it, i) => (
+                      <View key={`s_${i}`} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                        <Text style={{ color: c.textSecondary, fontSize: 12, flex: 1 }}>
+                          • {it.expense?.title}
+                        </Text>
+                        <Text style={{ color: c.textSecondary, fontWeight: '700', fontSize: 12 }}>
+                          {formatINR(it.amount)}
+                        </Text>
+                      </View>
+                    ))
+                  )}
+                </View>
+              )}
+            </View>
+          );
+        })}
+      </View>
+
+      {/* Expense List */}
+      <View style={{ gap: 10 }}>
+        <Text style={[styles.sectionTitle, { color: c.text }]}>All Expenses ({expenses.length})</Text>
+        {expenses.map((e) => {
+          const ep = payers.filter((p) => p.expense_id === e.id);
+          const paidText = ep.map((p) => `${userName(p.user_id)} ${formatINR(p.amount_paid)}`).join(', ');
+          return (
+            <View
+              key={e.id}
+              style={[styles.expCard, { backgroundColor: c.card, borderColor: c.border }]}
+            >
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ color: c.text, fontWeight: '700', fontSize: 15 }}>{e.title}</Text>
+                <Text style={{ color: c.textSecondary, fontSize: 12 }}>
+                  {e.category} · {e.split_type.replace('_', ' ')} · {formatDisplayDate(e.date)}
+                </Text>
+                <Text style={{ color: c.textMuted, fontSize: 12 }}>Paid by: {paidText}</Text>
+              </View>
+              <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                <Text style={{ color: c.primary, fontWeight: '800', fontSize: 16 }}>
+                  {formatINR(e.total_amount)}
+                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  {e.split_type !== 'custom' && e.split_type !== 'selected' && (
+                    <Pressable
+                      onPress={async () => {
+                        await recalculateExpenseSplits(e.id);
+                        Alert.alert('Re-split Done', `"${e.title}" updated for all current members.`);
+                      }}
+                    >
+                      <Ionicons name="refresh-outline" size={16} color={c.blue} />
+                    </Pressable>
+                  )}
+                  <Pressable
+                    onPress={() =>
+                      Alert.alert('Delete Expense?', e.title, [
+                        { text: 'Cancel', style: 'cancel' },
+                        { text: 'Delete', style: 'destructive', onPress: () => deleteExpense(e.id) },
+                      ])
+                    }
+                  >
+                    <Ionicons name="trash-outline" size={16} color={c.red} />
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          );
+        })}
+      </View>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { padding: 16, gap: 14, paddingBottom: 36 },
+  summaryCard: { borderRadius: 20, padding: 18, gap: 4 },
+  row: { flexDirection: 'row', gap: 10 },
+  heroBtn: { flex: 1, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
+  card: { borderRadius: 16, padding: 15, borderWidth: 1, gap: 10 },
+  sectionTitle: { fontSize: 16, fontWeight: '800' },
+  transferRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 10,
+    borderTopWidth: 1,
+    gap: 10,
+  },
+  smallBtn: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 999 },
+  expCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 14,
+    borderRadius: 14,
+    borderWidth: 1,
+    gap: 10,
+  },
+});
