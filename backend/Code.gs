@@ -1,0 +1,479 @@
+/**
+ * Adda Zone Picnic App — Google Apps Script Backend
+ * Storage: Google Sheets (Adda_Zone_DB) + Google Drive (per-event compressed photo folders)
+ * Concurrency: LockService prevents overwrite bugs when multiple friends save at once.
+ */
+
+const CONFIG = {
+  ROOT_FOLDER_ID: '1fwDDKIrqBGVycWXkFR_dAaAutyiMERWT', // Default shared Drive folder
+  ROOT_FOLDER_NAME: 'Adda_Zone_Picnic',
+  SHEET_NAME: 'Adda_Zone_DB',
+  API_KEY: 'CHANGE_ME_TO_A_GROUP_SECRET', // Optional shared secret; leave '' to disable check
+};
+
+const TABLES = {
+  Settings: [
+    'key', 'value', 'updated_at',
+  ],
+  Users: [
+    'id', 'name', 'family_name', 'email', 'phone',
+    'role', 'default_adults', 'default_kids', 'pin', 'created_at',
+  ],
+  Picnics: [
+    'id', 'year', 'event_type', 'title', 'event_date', 'meet_time',
+    'spot_name', 'map_url', 'status', 'kid_share_ratio',
+    'drive_folder_id', 'cover_file_id', 'cover_url', 'notes', 'created_by', 'created_at',
+  ],
+  RSVPs: [
+    'id', 'picnic_id', 'user_id', 'status',
+    'adults_count', 'kids_count', 'guests_count', 'updated_at',
+  ],
+  Expenses: [
+    'id', 'picnic_id', 'title', 'category', 'total_amount',
+    'split_type', 'receipt_url', 'date', 'notes', 'created_by', 'created_at',
+  ],
+  Expense_Payers: [
+    'id', 'expense_id', 'picnic_id', 'user_id', 'amount_paid',
+  ],
+  Expense_Splits: [
+    'id', 'expense_id', 'picnic_id', 'user_id', 'share_amount',
+  ],
+  Settlements: [
+    'id', 'picnic_id', 'from_user_id', 'to_user_id', 'amount',
+    'method', 'status', 'note', 'paid_at', 'confirmed_at',
+  ],
+  Photos: [
+    'id', 'picnic_id', 'type', 'drive_file_id', 'url',
+    'thumb_url', 'caption', 'uploaded_by', 'uploaded_at',
+  ],
+  Messages: [
+    'id', 'picnic_id', 'sender_id', 'text', 'image_url',
+    'reply_to_id', 'is_pinned', 'created_at',
+  ],
+  Polls: [
+    'id', 'picnic_id', 'question', 'options_json', 'votes_json',
+    'created_by', 'is_closed', 'created_at',
+  ],
+  Activities: [
+    'id', 'picnic_id', 'title', 'time_slot', 'assigned_to',
+    'category', 'status', 'notes', 'created_by', 'created_at',
+  ],
+  Reminders: [
+    'id', 'picnic_id', 'group_id', 'type', 'target_user_id', 'title', 'message',
+    'remind_at', 'location', 'map_url', 'created_by', 'is_broadcast', 'created_at',
+  ],
+  Live_Locations: [
+    'id', 'user_id', 'picnic_id', 'group_id', 'lat', 'lng',
+    'accuracy', 'status_note', 'is_sharing', 'expires_at', 'updated_at',
+  ],
+  Sub_Groups: [
+    'id', 'name', 'category', 'emoji', 'description',
+    'member_ids_json', 'created_by', 'created_at',
+  ],
+  Group_Messages: [
+    'id', 'group_id', 'sender_id', 'text', 'image_url', 'is_pinned', 'created_at',
+  ],
+};
+
+// -------------------- ONE-TIME SETUP --------------------
+
+function setup() {
+  const root = getOrCreateRootFolder_();
+  const ss = getOrCreateSpreadsheet_(root);
+  Object.keys(TABLES).forEach((name) => {
+    getOrCreateSheet_(ss, name, TABLES[name]);
+  });
+  // Store Drive path/folder metadata inside the Settings tab itself
+  upsertRow_('Settings', { key: 'root_folder_name', value: root.getName(), updated_at: new Date().toISOString() }, ['key']);
+  upsertRow_('Settings', { key: 'root_folder_id', value: root.getId(), updated_at: new Date().toISOString() }, ['key']);
+  upsertRow_('Settings', { key: 'root_folder_url', value: root.getUrl(), updated_at: new Date().toISOString() }, ['key']);
+  upsertRow_('Settings', { key: 'sheet_id', value: ss.getId(), updated_at: new Date().toISOString() }, ['key']);
+  upsertRow_('Settings', { key: 'sheet_url', value: ss.getUrl(), updated_at: new Date().toISOString() }, ['key']);
+  upsertRow_('Settings', { key: 'group_name', value: 'Adda Zone', updated_at: new Date().toISOString() }, ['key']);
+  upsertRow_('Settings', { key: 'default_kid_share_ratio', value: '0.5', updated_at: new Date().toISOString() }, ['key']);
+
+  return {
+    rootFolderId: root.getId(),
+    rootFolderUrl: root.getUrl(),
+    sheetId: ss.getId(),
+    sheetUrl: ss.getUrl(),
+  };
+}
+
+// -------------------- HTTP ENTRYPOINTS --------------------
+
+function doGet(e) {
+  try {
+    const params = e.parameter || {};
+    checkAuth_(params.apiKey);
+    const action = params.action || 'ping';
+
+    if (action === 'ping') {
+      return jsonOut_({ ok: true, service: 'Adda Zone Picnic DB', ts: new Date().toISOString() });
+    }
+    if (action === 'bootstrap') {
+      return jsonOut_({ ok: true, data: readAllTables_(params.picnicId) });
+    }
+    if (action === 'list') {
+      const table = params.table;
+      assertTable_(table);
+      const rows = readTable_(table);
+      const filtered = params.picnicId
+        ? rows.filter((r) => String(r.picnic_id) === String(params.picnicId))
+        : rows;
+      return jsonOut_({ ok: true, data: filtered });
+    }
+    return jsonOut_({ ok: false, error: 'Unknown GET action: ' + action });
+  } catch (err) {
+    return jsonOut_({ ok: false, error: String(err.message || err) });
+  }
+}
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const body = JSON.parse((e.postData && e.postData.contents) || '{}');
+    checkAuth_(body.apiKey);
+    const action = body.action;
+
+    switch (action) {
+      case 'setup':
+        return jsonOut_({ ok: true, data: setup() });
+
+      case 'insert':
+        assertTable_(body.table);
+        return jsonOut_({ ok: true, data: insertRow_(body.table, body.row || {}) });
+
+      case 'upsert':
+        assertTable_(body.table);
+        return jsonOut_({ ok: true, data: upsertRow_(body.table, body.row || {}, body.matchKeys || ['id']) });
+
+      case 'update':
+        assertTable_(body.table);
+        return jsonOut_({ ok: true, data: updateRow_(body.table, body.id, body.patch || {}) });
+
+      case 'delete':
+        assertTable_(body.table);
+        return jsonOut_({ ok: true, data: deleteRow_(body.table, body.id) });
+
+      case 'createPicnic':
+        return jsonOut_({ ok: true, data: createPicnicWithFolder_(body.picnic || {}) });
+
+      case 'addExpense':
+        return jsonOut_({ ok: true, data: addExpenseBundle_(body.expense, body.payers || [], body.splits || []) });
+
+      case 'deleteExpense':
+        return jsonOut_({ ok: true, data: deleteExpenseBundle_(body.expenseId) });
+
+      case 'uploadPhoto':
+        return jsonOut_({ ok: true, data: uploadPhotoToDrive_(body) });
+
+      case 'saveSettings':
+        return jsonOut_({ ok: true, data: saveSettings_(body.settings || {}) });
+
+      default:
+        return jsonOut_({ ok: false, error: 'Unknown POST action: ' + action });
+    }
+  } catch (err) {
+    return jsonOut_({ ok: false, error: String(err.message || err) });
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+// -------------------- SPECIAL OPERATIONS --------------------
+
+function createPicnicWithFolder_(picnic) {
+  const root = getActiveRootFolder_();
+  const year = picnic.year || new Date().getFullYear();
+  const safeTitle = String(picnic.title || 'Picnic').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40);
+  const folderName = year + '_' + safeTitle;
+  const folder = root.createFolder(folderName);
+  folder.createFolder('spots');
+  folder.createFolder('gallery');
+
+  const row = Object.assign({}, picnic, {
+    id: picnic.id || Utilities.getUuid(),
+    year: year,
+    drive_folder_id: folder.getId(),
+    status: picnic.status || 'planning',
+    kid_share_ratio: picnic.kid_share_ratio !== undefined ? Number(picnic.kid_share_ratio) : 0.5,
+    created_at: new Date().toISOString(),
+  });
+  return insertRow_('Picnics', row);
+}
+
+function addExpenseBundle_(expense, payers, splits) {
+  const expenseId = expense.id || Utilities.getUuid();
+  const picnicId = expense.picnic_id;
+  const savedExpense = insertRow_('Expenses', Object.assign({}, expense, {
+    id: expenseId,
+    created_at: new Date().toISOString(),
+  }));
+
+  const savedPayers = payers.map((p) =>
+    insertRow_('Expense_Payers', {
+      id: p.id || Utilities.getUuid(),
+      expense_id: expenseId,
+      picnic_id: picnicId,
+      user_id: p.user_id,
+      amount_paid: Number(p.amount_paid || 0),
+    })
+  );
+
+  const savedSplits = splits.map((s) =>
+    insertRow_('Expense_Splits', {
+      id: s.id || Utilities.getUuid(),
+      expense_id: expenseId,
+      picnic_id: picnicId,
+      user_id: s.user_id,
+      share_amount: Number(s.share_amount || 0),
+    })
+  );
+
+  return { expense: savedExpense, payers: savedPayers, splits: savedSplits };
+}
+
+function deleteExpenseBundle_(expenseId) {
+  deleteRow_('Expenses', expenseId);
+  deleteWhere_('Expense_Payers', 'expense_id', expenseId);
+  deleteWhere_('Expense_Splits', 'expense_id', expenseId);
+  return { deleted: expenseId };
+}
+
+function saveSettings_(settingsMap) {
+  const updated = [];
+  const now = new Date().toISOString();
+  Object.keys(settingsMap).forEach((k) => {
+    updated.push(upsertRow_('Settings', { key: k, value: String(settingsMap[k]), updated_at: now }, ['key']));
+  });
+  return updated;
+}
+
+function getSettingMap_() {
+  try {
+    const rows = readTable_('Settings');
+    const map = {};
+    rows.forEach((r) => {
+      if (r.key) map[String(r.key)] = String(r.value || '');
+    });
+    return map;
+  } catch (_) {
+    return {};
+  }
+}
+
+function uploadPhotoToDrive_(body) {
+  // body: { picnic_id, type ('cover'|'spot'|'gallery'), fileName, mimeType, base64, caption, uploaded_by }
+  const picnics = readTable_('Picnics');
+  const picnic = picnics.find((p) => String(p.id) === String(body.picnic_id));
+  if (!picnic) throw new Error('Picnic not found: ' + body.picnic_id);
+
+  let folder = picnic.drive_folder_id
+    ? DriveApp.getFolderById(picnic.drive_folder_id)
+    : getActiveRootFolder_();
+
+  if (body.type === 'spot') {
+    folder = getOrCreateChildFolder_(folder, 'spots');
+  } else if (body.type === 'gallery') {
+    folder = getOrCreateChildFolder_(folder, 'gallery');
+  }
+
+  const mimeType = body.mimeType || 'image/jpeg';
+  const fileName = body.fileName || (body.type + '_' + Date.now() + '.jpg');
+  const bytes = Utilities.base64Decode(body.base64);
+  const blob = Utilities.newBlob(bytes, mimeType, fileName);
+  const file = folder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+  const fileId = file.getId();
+  const url = 'https://drive.google.com/uc?export=view&id=' + fileId;
+  const thumbUrl = 'https://drive.google.com/thumbnail?id=' + fileId + '&sz=w800';
+
+  if (body.type === 'cover') {
+    updateRow_('Picnics', picnic.id, { cover_file_id: fileId, cover_url: thumbUrl });
+  }
+
+  return insertRow_('Photos', {
+    id: Utilities.getUuid(),
+    picnic_id: picnic.id,
+    type: body.type || 'gallery',
+    drive_file_id: fileId,
+    url: url,
+    thumb_url: thumbUrl,
+    caption: body.caption || '',
+    uploaded_by: body.uploaded_by || '',
+    uploaded_at: new Date().toISOString(),
+  });
+}
+
+// -------------------- SHEET HELPERS --------------------
+
+function readAllTables_(picnicId) {
+  const result = {};
+  Object.keys(TABLES).forEach((name) => {
+    const rows = readTable_(name);
+    if (picnicId && name !== 'Users' && name !== 'Picnics') {
+      result[name] = rows.filter((r) => String(r.picnic_id) === String(picnicId));
+    } else {
+      result[name] = rows;
+    }
+  });
+  return result;
+}
+
+function readTable_(tableName) {
+  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
+  const sheet = getOrCreateSheet_(ss, tableName, TABLES[tableName]);
+  const values = sheet.getDataRange().getValues();
+  if (values.length <= 1) return [];
+  const headers = values[0];
+  return values.slice(1).map((row) => {
+    const obj = {};
+    headers.forEach((h, i) => {
+      obj[h] = row[i];
+    });
+    return obj;
+  });
+}
+
+function insertRow_(tableName, obj) {
+  const headers = TABLES[tableName];
+  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
+  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const rowObj = Object.assign({}, obj);
+  if (!rowObj.id) rowObj.id = Utilities.getUuid();
+  const rowValues = headers.map((h) => (rowObj[h] !== undefined && rowObj[h] !== null ? rowObj[h] : ''));
+  sheet.appendRow(rowValues);
+  return rowObj;
+}
+
+function upsertRow_(tableName, obj, matchKeys) {
+  const headers = TABLES[tableName];
+  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
+  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const values = sheet.getDataRange().getValues();
+
+  for (let r = 1; r < values.length; r++) {
+    const existing = {};
+    headers.forEach((h, i) => (existing[h] = values[r][i]));
+    const isMatch = matchKeys.every((k) => String(existing[k]) === String(obj[k]));
+    if (isMatch) {
+      const merged = Object.assign({}, existing, obj);
+      const nextRow = headers.map((h) => (merged[h] !== undefined && merged[h] !== null ? merged[h] : ''));
+      sheet.getRange(r + 1, 1, 1, headers.length).setValues([nextRow]);
+      return merged;
+    }
+  }
+  return insertRow_(tableName, obj);
+}
+
+function updateRow_(tableName, id, patch) {
+  const headers = TABLES[tableName];
+  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
+  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const values = sheet.getDataRange().getValues();
+  const idIdx = headers.indexOf('id');
+
+  for (let r = 1; r < values.length; r++) {
+    if (String(values[r][idIdx]) === String(id)) {
+      const existing = {};
+      headers.forEach((h, i) => (existing[h] = values[r][i]));
+      const merged = Object.assign({}, existing, patch);
+      const nextRow = headers.map((h) => (merged[h] !== undefined && merged[h] !== null ? merged[h] : ''));
+      sheet.getRange(r + 1, 1, 1, headers.length).setValues([nextRow]);
+      return merged;
+    }
+  }
+  throw new Error('Row not found in ' + tableName + ': ' + id);
+}
+
+function deleteRow_(tableName, id) {
+  return deleteWhere_(tableName, 'id', id);
+}
+
+function deleteWhere_(tableName, column, value) {
+  const headers = TABLES[tableName];
+  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
+  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const values = sheet.getDataRange().getValues();
+  const idx = headers.indexOf(column);
+  let deleted = 0;
+
+  for (let r = values.length - 1; r >= 1; r--) {
+    if (String(values[r][idx]) === String(value)) {
+      sheet.deleteRow(r + 1);
+      deleted++;
+    }
+  }
+  return { deleted };
+}
+
+// -------------------- DRIVE HELPERS --------------------
+
+function getActiveRootFolder_() {
+  const settings = getSettingMap_();
+  if (settings.root_folder_id) {
+    try {
+      return DriveApp.getFolderById(settings.root_folder_id);
+    } catch (_) {}
+  }
+  if (settings.root_folder_name) {
+    const it = DriveApp.getFoldersByName(settings.root_folder_name);
+    if (it.hasNext()) return it.next();
+    return DriveApp.createFolder(settings.root_folder_name);
+  }
+  return getOrCreateRootFolder_();
+}
+
+function getOrCreateRootFolder_() {
+  if (CONFIG.ROOT_FOLDER_ID) {
+    try {
+      return DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID);
+    } catch (_) {}
+  }
+  const it = DriveApp.getFoldersByName(CONFIG.ROOT_FOLDER_NAME);
+  return it.hasNext() ? it.next() : DriveApp.createFolder(CONFIG.ROOT_FOLDER_NAME);
+}
+
+function getOrCreateChildFolder_(parent, name) {
+  const it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
+}
+
+function getOrCreateSpreadsheet_(rootFolder) {
+  const it = rootFolder.getFilesByName(CONFIG.SHEET_NAME);
+  if (it.hasNext()) {
+    return SpreadsheetApp.openById(it.next().getId());
+  }
+  const ss = SpreadsheetApp.create(CONFIG.SHEET_NAME);
+  const file = DriveApp.getFileById(ss.getId());
+  file.moveTo(rootFolder);
+  return ss;
+}
+
+function getOrCreateSheet_(ss, name, headers) {
+  let sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    sheet.appendRow(headers);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function assertTable_(tableName) {
+  if (!TABLES[tableName]) throw new Error('Invalid table: ' + tableName);
+}
+
+function checkAuth_(key) {
+  if (CONFIG.API_KEY && CONFIG.API_KEY !== 'CHANGE_ME_TO_A_GROUP_SECRET' && key !== CONFIG.API_KEY) {
+    throw new Error('Unauthorized API key');
+  }
+}
+
+function jsonOut_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
