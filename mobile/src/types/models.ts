@@ -222,6 +222,16 @@ export interface GroupMessage {
   created_at: string;
 }
 
+export interface ActivityLog {
+  id: string;
+  picnic_id: string;
+  actor_id: string;
+  actor_name: string;
+  action: string;
+  details: string;
+  created_at: string;
+}
+
 export interface SettingRow {
   key: string;
   value: string;
@@ -245,6 +255,7 @@ export interface DatabaseSnapshot {
   Live_Locations: LiveLocation[];
   Sub_Groups: SubGroup[];
   Group_Messages: GroupMessage[];
+  Activity_Log?: ActivityLog[];
 }
 
 export interface SyncConfig {

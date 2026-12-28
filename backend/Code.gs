@@ -73,6 +73,9 @@ const TABLES = {
   Group_Messages: [
     'id', 'group_id', 'sender_id', 'text', 'image_url', 'is_pinned', 'created_at',
   ],
+  Activity_Log: [
+    'id', 'picnic_id', 'actor_id', 'actor_name', 'action', 'details', 'created_at',
+  ],
 };
 
 // -------------------- ONE-TIME SETUP --------------------
@@ -145,39 +148,66 @@ function doPost(e) {
         assertTable_(body.table);
         const inserted = insertRow_(body.table, body.row || {});
         if (body.table === 'Reminders') {
-          try {
-            dispatchReminderPush_(inserted);
-          } catch (_) {}
+          try { dispatchReminderPush_(inserted); } catch (_) {}
         } else if (body.table === 'Messages' || body.table === 'Group_Messages') {
-          try {
-            dispatchChatPush_(body.table, inserted);
-          } catch (_) {}
+          try { dispatchChatPush_(body.table, inserted); } catch (_) {}
         }
+        try {
+          if (body.table !== 'Activity_Log' && body.table !== 'Live_Locations' && body.table !== 'Messages' && body.table !== 'Group_Messages') {
+            logActivity_(inserted.created_by || inserted.user_id || '', 'added', body.table, inserted.title || inserted.name || inserted.text || inserted.id, inserted.picnic_id || '');
+          }
+        } catch (_) {}
         return jsonOut_({ ok: true, data: inserted });
 
       case 'upsert':
         assertTable_(body.table);
-        return jsonOut_({ ok: true, data: upsertRow_(body.table, body.row || {}, body.matchKeys || ['id']) });
+        const upserted = upsertRow_(body.table, body.row || {}, body.matchKeys || ['id']);
+        try {
+          if (body.table !== 'Live_Locations' && body.table !== 'Settings' && body.table !== 'Activity_Log') {
+            logActivity_(upserted.user_id || upserted.created_by || '', 'updated', body.table, upserted.status ? ('RSVP: ' + upserted.status) : (upserted.id || ''), upserted.picnic_id || '');
+          }
+        } catch (_) {}
+        return jsonOut_({ ok: true, data: upserted });
 
       case 'update':
         assertTable_(body.table);
-        return jsonOut_({ ok: true, data: updateRow_(body.table, body.id, body.patch || {}) });
+        const updated = updateRow_(body.table, body.id, body.patch || {});
+        try {
+          if (body.table !== 'Live_Locations' && body.table !== 'Activity_Log') {
+            logActivity_(body.actorId || updated.created_by || updated.user_id || '', 'edited', body.table, updated.title || updated.name || updated.id, updated.picnic_id || '');
+          }
+        } catch (_) {}
+        return jsonOut_({ ok: true, data: updated });
 
       case 'delete':
         assertTable_(body.table);
-        return jsonOut_({ ok: true, data: deleteRow_(body.table, body.id) });
+        const deleted = deleteRow_(body.table, body.id);
+        try {
+          if (body.table !== 'Activity_Log') {
+            logActivity_(body.actorId || '', 'deleted', body.table, String(body.id || ''), '');
+          }
+        } catch (_) {}
+        return jsonOut_({ ok: true, data: deleted });
 
       case 'createPicnic':
-        return jsonOut_({ ok: true, data: createPicnicWithFolder_(body.picnic || {}) });
+        const createdPicnic = createPicnicWithFolder_(body.picnic || {});
+        try { logActivity_(createdPicnic.created_by || '', 'created event', 'Picnics', createdPicnic.title || '', createdPicnic.id || ''); } catch (_) {}
+        return jsonOut_({ ok: true, data: createdPicnic });
 
       case 'addExpense':
-        return jsonOut_({ ok: true, data: addExpenseBundle_(body.expense, body.payers || [], body.splits || []) });
+        const addedExp = addExpenseBundle_(body.expense, body.payers || [], body.splits || []);
+        try { logActivity_((body.expense && body.expense.created_by) || '', 'added expense', 'Expenses', ((body.expense && body.expense.title) || '') + ' (₹' + ((body.expense && body.expense.total_amount) || 0) + ')', (body.expense && body.expense.picnic_id) || ''); } catch (_) {}
+        return jsonOut_({ ok: true, data: addedExp });
 
       case 'deleteExpense':
-        return jsonOut_({ ok: true, data: deleteExpenseBundle_(body.expenseId) });
+        const delExp = deleteExpenseBundle_(body.expenseId);
+        try { logActivity_(body.actorId || '', 'deleted expense', 'Expenses', String(body.expenseId || ''), ''); } catch (_) {}
+        return jsonOut_({ ok: true, data: delExp });
 
       case 'uploadPhoto':
-        return jsonOut_({ ok: true, data: uploadPhotoToDrive_(body) });
+        const uploadedPh = uploadPhotoToDrive_(body);
+        try { logActivity_(body.uploaded_by || '', 'uploaded photo', 'Photos', body.type || 'gallery', body.picnic_id || ''); } catch (_) {}
+        return jsonOut_({ ok: true, data: uploadedPh });
 
       case 'saveSettings':
         return jsonOut_({ ok: true, data: saveSettings_(body.settings || {}) });
@@ -461,6 +491,24 @@ function getOrCreateSpreadsheet_(rootFolder) {
   const file = DriveApp.getFileById(ss.getId());
   file.moveTo(rootFolder);
   return ss;
+}
+
+function logActivity_(actorId, action, table, details, picnicId) {
+  let actorName = 'Member';
+  if (actorId) {
+    const users = readTable_('Users');
+    const u = users.find((x) => String(x.id) === String(actorId));
+    if (u && u.name) actorName = String(u.name);
+  }
+  insertRow_('Activity_Log', {
+    id: Utilities.getUuid(),
+    picnic_id: picnicId || '',
+    actor_id: actorId || '',
+    actor_name: actorName,
+    action: String(action || ''),
+    details: String(table ? (table + ': ' + (details || '')) : (details || '')),
+    created_at: new Date().toISOString(),
+  });
 }
 
 function dispatchChatPush_(table, msg) {

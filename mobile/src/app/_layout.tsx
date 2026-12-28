@@ -24,6 +24,7 @@ export default function RootLayout() {
         <Stack.Screen name="index" options={{ headerShown: false }} />
         <Stack.Screen name="login" options={{ headerShown: false }} />
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        <Stack.Screen name="activity-log" options={{ title: 'Activity Log' }} />
         <Stack.Screen name="group/[id]" options={{ title: 'Sub-Group' }} />
         <Stack.Screen name="picnic/new" options={{ title: 'New Plan', presentation: 'modal' }} />
         <Stack.Screen name="picnic/[id]/index" options={{ title: 'Event Details' }} />

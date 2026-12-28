@@ -28,28 +28,58 @@ const SPLIT_OPTIONS: Array<{ key: SplitType; label: string }> = [
 ];
 
 export default function AddExpenseScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, expenseId } = useLocalSearchParams<{ id: string; expenseId?: string }>();
   const c = usePalette();
   const insets = useSafeAreaInsets();
-  const { db, currentUser, addExpense } = useApp();
+  const { db, currentUser, addExpense, updateExpense } = useApp();
 
   const picnic = db.Picnics.find((p) => p.id === id);
   const rsvps = db.RSVPs.filter((r) => r.picnic_id === id);
+  const existing = expenseId ? db.Expenses.find((e) => e.id === expenseId) : undefined;
+  const existingPayers = expenseId
+    ? db.Expense_Payers.filter((p) => p.expense_id === expenseId)
+    : [];
+  const existingSplits = expenseId
+    ? db.Expense_Splits.filter((s) => s.expense_id === expenseId)
+    : [];
 
-  const [title, setTitle] = useState('');
-  const [totalAmount, setTotalAmount] = useState('');
-  const [category, setCategory] = useState<ExpenseCategory>('Food');
-  const [splitType, setSplitType] = useState<SplitType>('per_head');
-  const [notes, setNotes] = useState('');
+  const [title, setTitle] = useState(existing?.title ?? '');
+  const [totalAmount, setTotalAmount] = useState(
+    existing ? String(existing.total_amount) : ''
+  );
+  const [category, setCategory] = useState<ExpenseCategory>(existing?.category ?? 'Food');
+  const [splitType, setSplitType] = useState<SplitType>(existing?.split_type ?? 'per_head');
+  const [notes, setNotes] = useState(existing?.notes ?? '');
 
   // Multi-payer support: map userId -> amount string
-  const [multiPayer, setMultiPayer] = useState(false);
-  const [singlePayerId, setSinglePayerId] = useState(currentUser?.id || db.Users[0]?.id || '');
-  const [payerAmounts, setPayerAmounts] = useState<Record<string, string>>({});
+  const [multiPayer, setMultiPayer] = useState(existingPayers.length > 1);
+  const [showPayerDropdown, setShowPayerDropdown] = useState(false);
+  const [singlePayerId, setSinglePayerId] = useState(
+    existingPayers[0]?.user_id || currentUser?.id || db.Users[0]?.id || ''
+  );
+  const [payerAmounts, setPayerAmounts] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    existingPayers.forEach((p) => {
+      map[p.user_id] = String(p.amount_paid);
+    });
+    return map;
+  });
 
   // Selected members for split
-  const [selectedIds, setSelectedIds] = useState<string[]>(db.Users.map((u) => u.id));
-  const [customShares, setCustomShares] = useState<Record<string, string>>({});
+  const [selectedIds, setSelectedIds] = useState<string[]>(
+    existingSplits.length > 0
+      ? existingSplits.map((s) => s.user_id)
+      : db.Users.map((u) => u.id)
+  );
+  const [customShares, setCustomShares] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    if (existing?.split_type === 'custom') {
+      existingSplits.forEach((s) => {
+        map[s.user_id] = String(s.share_amount);
+      });
+    }
+    return map;
+  });
   const [saving, setSaving] = useState(false);
 
   const toggleMember = (uid: string) => {
@@ -113,21 +143,22 @@ export default function AddExpenseScreen() {
 
     setSaving(true);
     try {
-      await addExpense(
-        {
-          picnic_id: id,
-          title: title.trim(),
-          category,
-          total_amount: amount,
-          split_type: splitType,
-          receipt_url: '',
-          date: new Date().toISOString().slice(0, 10),
-          notes: notes.trim(),
-          created_by: currentUser?.id || singlePayerId,
-        },
-        payers,
-        splits
-      );
+      const payload = {
+        picnic_id: id,
+        title: title.trim(),
+        category,
+        total_amount: amount,
+        split_type: splitType,
+        receipt_url: existing?.receipt_url || '',
+        date: existing?.date || new Date().toISOString().slice(0, 10),
+        notes: notes.trim(),
+        created_by: existing?.created_by || currentUser?.id || singlePayerId,
+      };
+      if (existing) {
+        await updateExpense(existing.id, payload, payers, splits);
+      } else {
+        await addExpense(payload, payers, splits);
+      }
       router.back();
     } catch (err) {
       Alert.alert('Error', err instanceof Error ? err.message : 'Could not save expense.');
@@ -202,27 +233,65 @@ export default function AddExpenseScreen() {
       </View>
 
       {!multiPayer ? (
-        <View style={styles.chipWrap}>
-          {db.Users.map((u) => {
-            const active = singlePayerId === u.id;
-            return (
-              <Pressable
-                key={u.id}
-                onPress={() => setSinglePayerId(u.id)}
-                style={[
-                  styles.chip,
-                  {
-                    backgroundColor: active ? c.greenSoft : c.card,
-                    borderColor: active ? c.green : c.border,
-                  },
-                ]}
-              >
-                <Text style={{ color: active ? c.green : c.text, fontWeight: '700', fontSize: 13 }}>
-                  {u.name}
-                </Text>
-              </Pressable>
-            );
-          })}
+        <View style={{ gap: 6 }}>
+          <Pressable
+            onPress={() => setShowPayerDropdown((v) => !v)}
+            style={[
+              styles.input,
+              {
+                borderColor: showPayerDropdown ? c.green : c.border,
+                backgroundColor: c.card,
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+              },
+            ]}
+          >
+            <Text style={{ color: c.text, fontWeight: '700', fontSize: 15 }}>
+              {db.Users.find((u) => u.id === singlePayerId)?.family_name ||
+                db.Users.find((u) => u.id === singlePayerId)?.name ||
+                'Select who paid'}
+            </Text>
+            <Text style={{ color: c.textSecondary, fontWeight: '700' }}>
+              {showPayerDropdown ? '▲' : '▼'}
+            </Text>
+          </Pressable>
+          {showPayerDropdown && (
+            <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border, padding: 6 }]}>
+              {db.Users.map((u) => {
+                const active = singlePayerId === u.id;
+                return (
+                  <Pressable
+                    key={u.id}
+                    onPress={() => {
+                      setSinglePayerId(u.id);
+                      setShowPayerDropdown(false);
+                    }}
+                    style={{
+                      paddingVertical: 10,
+                      paddingHorizontal: 12,
+                      borderRadius: 10,
+                      backgroundColor: active ? c.greenSoft : 'transparent',
+                      flexDirection: 'row',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: active ? c.green : c.text,
+                        fontWeight: active ? '800' : '600',
+                        fontSize: 14,
+                      }}
+                    >
+                      {u.family_name || u.name}
+                    </Text>
+                    {active && <Text style={{ color: c.green, fontWeight: '800' }}>✓</Text>}
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
         </View>
       ) : (
         <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
@@ -321,7 +390,7 @@ export default function AddExpenseScreen() {
         style={[styles.primaryBtn, { backgroundColor: c.primary, opacity: saving ? 0.6 : 1 }]}
       >
         <Text style={{ color: c.primaryText, fontWeight: '800', fontSize: 16 }}>
-          {saving ? 'Saving...' : 'Save Expense'}
+          {saving ? 'Saving...' : existing ? 'Save Expense Changes' : 'Save Expense'}
         </Text>
       </Pressable>
     </ScrollView>

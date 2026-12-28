@@ -316,6 +316,13 @@ export default function ExpensesScreen() {
                   {formatINR(e.total_amount)}
                 </Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <Pressable
+                    onPress={() =>
+                      router.push(`/picnic/${id}/add-expense?expenseId=${e.id}` as never)
+                    }
+                  >
+                    <Ionicons name="pencil-outline" size={16} color={c.primary} />
+                  </Pressable>
                   {e.split_type !== 'custom' && e.split_type !== 'selected' && (
                     <Pressable
                       onPress={async () => {

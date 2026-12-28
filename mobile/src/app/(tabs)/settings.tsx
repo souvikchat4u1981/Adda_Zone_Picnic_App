@@ -140,6 +140,14 @@ export default function SettingsScreen() {
           {currentUser?.default_kids ?? 0}K
         </Text>
         <Pressable
+          onPress={() => router.push('/activity-log' as never)}
+          style={[styles.outlineBtn, { borderColor: c.primary, backgroundColor: c.primarySoft }]}
+        >
+          <Text style={{ color: c.primary, fontWeight: '700' }}>
+            📋 View Activity Log (Who Did What)
+          </Text>
+        </Pressable>
+        <Pressable
           onPress={async () => {
             await logout();
             router.replace('/login');

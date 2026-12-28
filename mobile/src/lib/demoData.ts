@@ -28,6 +28,7 @@ export function createEmptyDb(groupName = 'Adda Zone'): DatabaseSnapshot {
     Live_Locations: [],
     Sub_Groups: [],
     Group_Messages: [],
+    Activity_Log: [],
   };
 }
 

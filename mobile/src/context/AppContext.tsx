@@ -69,6 +69,12 @@ interface AppContextValue {
     payers: Array<{ user_id: string; amount_paid: number }>,
     splits: Array<{ user_id: string; share_amount: number }>
   ) => Promise<void>;
+  updateExpense: (
+    expenseId: string,
+    expensePatch: Omit<Expense, 'id' | 'created_at'>,
+    payers: Array<{ user_id: string; amount_paid: number }>,
+    splits: Array<{ user_id: string; share_amount: number }>
+  ) => Promise<void>;
   deleteExpense: (expenseId: string) => Promise<void>;
   recalculateExpenseSplits: (expenseId: string) => Promise<void>;
   recalculateAllPicnicSplits: (picnicId: string) => Promise<void>;
@@ -365,7 +371,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const nextUsers = db.Users.map((u) => (u.id === id ? { ...u, ...patch } : u));
       await persistDb({ ...db, Users: nextUsers });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'update', table: 'Users', id, patch });
+        await postDriveAction(syncConfig, { action: 'update', table: 'Users', id, patch, actorId: currentUser?.id || '' });
       }
     },
     [db, isConnected, persistDb, syncConfig]
@@ -382,7 +388,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         await logout();
       }
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'delete', table: 'Users', id });
+        await postDriveAction(syncConfig, { action: 'delete', table: 'Users', id, actorId: currentUser?.id || '' });
       }
     },
     [db, isConnected, logout, persistDb, syncConfig, userId]
@@ -432,7 +438,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const next = db.Picnics.map((p) => (p.id === id ? { ...p, ...patch } : p));
       await persistDb({ ...db, Picnics: next });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'update', table: 'Picnics', id, patch });
+        await postDriveAction(syncConfig, { action: 'update', table: 'Picnics', id, patch, actorId: currentUser?.id || '' });
       }
     },
     [db, isConnected, persistDb, syncConfig]
@@ -455,7 +461,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Reminders: db.Reminders.filter((r) => r.picnic_id !== id),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'delete', table: 'Picnics', id });
+        await postDriveAction(syncConfig, { action: 'delete', table: 'Picnics', id, actorId: currentUser?.id || '' });
       }
     },
     [db, isConnected, persistDb, syncConfig]
@@ -570,6 +576,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [db, isConnected, persistDb, syncConfig]
   );
 
+  const updateExpense = useCallback(
+    async (
+      expenseId: string,
+      expenseInput: Omit<Expense, 'id' | 'created_at'>,
+      payersInput: Array<{ user_id: string; amount_paid: number }>,
+      splitsInput: Array<{ user_id: string; share_amount: number }>
+    ) => {
+      const existing = db.Expenses.find((e) => e.id === expenseId);
+      const expense: Expense = {
+        ...expenseInput,
+        id: expenseId,
+        created_at: existing?.created_at || new Date().toISOString(),
+      };
+      const payers: ExpensePayer[] = payersInput.map((p) => ({
+        id: makeId('ep'),
+        expense_id: expenseId,
+        picnic_id: expense.picnic_id,
+        user_id: p.user_id,
+        amount_paid: p.amount_paid,
+      }));
+      const splits: ExpenseSplit[] = splitsInput.map((s) => ({
+        id: makeId('es'),
+        expense_id: expenseId,
+        picnic_id: expense.picnic_id,
+        user_id: s.user_id,
+        share_amount: s.share_amount,
+      }));
+      await persistDb({
+        ...db,
+        Expenses: db.Expenses.map((e) => (e.id === expenseId ? expense : e)),
+        Expense_Payers: [...db.Expense_Payers.filter((p) => p.expense_id !== expenseId), ...payers],
+        Expense_Splits: [...db.Expense_Splits.filter((s) => s.expense_id !== expenseId), ...splits],
+      });
+      if (isConnected) {
+        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId });
+        await postDriveAction(syncConfig, { action: 'addExpense', expense, payers, splits });
+      }
+    },
+    [db, isConnected, persistDb, syncConfig]
+  );
+
   const deleteExpense = useCallback(
     async (expenseId: string) => {
       await persistDb({
@@ -579,7 +626,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Expense_Splits: db.Expense_Splits.filter((s) => s.expense_id !== expenseId),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId });
+        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId, actorId: currentUser?.id || '' });
       }
     },
     [db, isConnected, persistDb, syncConfig]
@@ -1129,6 +1176,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         deletePicnic,
         saveRsvp,
         addExpense,
+        updateExpense,
         deleteExpense,
         recalculateExpenseSplits,
         recalculateAllPicnicSplits,
