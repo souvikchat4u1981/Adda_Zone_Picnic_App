@@ -25,7 +25,7 @@ export type ExpenseCategory =
   | 'Snacks'
   | 'Other';
 
-export type PhotoType = 'cover' | 'spot' | 'gallery';
+export type PhotoType = 'cover' | 'spot' | 'gallery' | 'chat';
 export type ActivityCategory = 'game' | 'food' | 'travel' | 'task' | 'other';
 export type ReminderType =
   | 'event'

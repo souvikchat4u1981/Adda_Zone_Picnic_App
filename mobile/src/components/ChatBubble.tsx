@@ -19,6 +19,7 @@ interface ChatBubbleProps {
   showSender: boolean;
   isFirstInGroup: boolean;
   isPinned?: boolean;
+  status?: 'sending' | 'sent' | 'read' | 'failed';
   replyTo?: { senderName: string; text: string } | null;
   theme: ChatTheme;
   isDark: boolean;
@@ -36,6 +37,7 @@ export function ChatBubble({
   showSender,
   isFirstInGroup,
   isPinned,
+  status = 'sent',
   replyTo,
   theme,
   isDark,
@@ -108,7 +110,15 @@ export function ChatBubble({
             {formatChatTime(createdAt)}
           </Text>
           {isMine ? (
-            <Ionicons name="checkmark-done" size={14} color={theme.tickColor} />
+            status === 'sending' ? (
+              <Ionicons name="time-outline" size={13} color={theme.metaText} />
+            ) : status === 'failed' ? (
+              <Ionicons name="alert-circle-outline" size={14} color="#EF4444" />
+            ) : status === 'read' ? (
+              <Ionicons name="checkmark-done" size={14} color={theme.tickColor} />
+            ) : (
+              <Ionicons name="checkmark" size={14} color={theme.metaText} />
+            )
           ) : null}
         </View>
       </View>

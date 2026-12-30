@@ -84,16 +84,20 @@ interface AppContextValue {
   confirmSettlement: (settlementId: string) => Promise<void>;
   uploadPhoto: (params: {
     picnic_id: string;
-    type: 'cover' | 'spot' | 'gallery';
+    type: 'cover' | 'spot' | 'gallery' | 'chat';
     base64: string;
     localUri: string;
     fileName: string;
     mimeType: string;
     caption?: string;
   }) => Promise<Photo>;
+  deletePhoto: (photoId: string) => Promise<void>;
   sendMessage: (picnic_id: string, text: string, is_pinned?: boolean, reply_to_id?: string, image_url?: string) => Promise<void>;
   deleteMessage: (messageId: string) => Promise<void>;
   togglePinMessage: (messageId: string) => Promise<void>;
+  pendingMessageIds: string[];
+  failedMessageIds: string[];
+  markChatRead: (scope: 'picnic' | 'group', scopeId: string, latestIso: string) => Promise<void>;
   createPoll: (picnic_id: string, question: string, options: string[]) => Promise<void>;
   votePoll: (pollId: string, optionIndex: number) => Promise<void>;
   addActivity: (item: Omit<ActivityItem, 'id' | 'created_at'>) => Promise<void>;
@@ -130,6 +134,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'saved' | 'error'>('idle');
   const [syncPendingCount, setSyncPendingCount] = useState(0);
+  const [pendingMessageIds, setPendingMessageIds] = useState<string[]>([]);
+  const [failedMessageIds, setFailedMessageIds] = useState<string[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
   const pendingWritesRef = useRef(0);
   const writeVersionRef = useRef(0);
@@ -484,6 +490,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       active = false;
     };
   }, [currentUser?.id, isConnected]);
+
+  // Silent last-seen heartbeat in Settings tab (no Apps Script change needed)
+  useEffect(() => {
+    if (!currentUser?.id || !isConnected) return;
+    const key = `last_seen_${currentUser.id}`;
+    const sendHeartbeat = () => {
+      const now = new Date().toISOString();
+      setDb((prev) => {
+        const nextSettings = [...(prev.Settings || [])];
+        const idx = nextSettings.findIndex((s) => String(s.key) === key);
+        if (idx >= 0) {
+          nextSettings[idx] = { key, value: now, updated_at: now };
+        } else {
+          nextSettings.push({ key, value: now, updated_at: now });
+        }
+        return { ...prev, Settings: nextSettings };
+      });
+      postDriveAction(syncConfig, {
+        action: 'saveSettings',
+        settings: { [key]: now },
+      }).catch(() => {});
+    };
+    sendHeartbeat();
+    const timer = setInterval(sendHeartbeat, 2 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [currentUser?.id, isConnected, syncConfig]);
 
   const createPicnic = useCallback(
     async (
@@ -897,7 +929,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const uploadPhoto = useCallback(
     async (params: {
       picnic_id: string;
-      type: 'cover' | 'spot' | 'gallery';
+      type: 'cover' | 'spot' | 'gallery' | 'chat';
       base64: string;
       localUri: string;
       fileName: string;
@@ -950,6 +982,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [currentUser?.id, db, isConnected, persistDb, syncConfig]
   );
 
+  const deletePhoto = useCallback(
+    async (photoId: string) => {
+      const target = db.Photos.find((p) => p.id === photoId);
+      const nextPhotos = db.Photos.filter((p) => p.id !== photoId);
+      const nextPicnics =
+        target?.type === 'cover'
+          ? db.Picnics.map((pc) =>
+              pc.id === target.picnic_id && pc.cover_file_id === target.drive_file_id
+                ? { ...pc, cover_file_id: '', cover_url: '' }
+                : pc
+            )
+          : db.Picnics;
+      await persistDb({ ...db, Photos: nextPhotos, Picnics: nextPicnics });
+      if (isConnected) {
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'delete',
+            table: 'Photos',
+            id: photoId,
+            actorId: currentUser?.id || '',
+          })
+        );
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
+  );
+
   const sendMessage = useCallback(
     async (picnic_id: string, text: string, is_pinned = false, reply_to_id = '', image_url = '') => {
       const msg: Message = {
@@ -964,29 +1023,87 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Messages: [...db.Messages, msg] });
       if (isConnected) {
-        void runSync(() =>
-          postDriveAction(syncConfig, { action: 'insert', table: 'Messages', row: msg })
-        );
+        setPendingMessageIds((prev) => [...prev, msg.id]);
+        setFailedMessageIds((prev) => prev.filter((x) => x !== msg.id));
+        void runSync(async () => {
+          try {
+            await postDriveAction(syncConfig, { action: 'insert', table: 'Messages', row: msg });
+            setPendingMessageIds((prev) => prev.filter((x) => x !== msg.id));
+          } catch (err) {
+            setPendingMessageIds((prev) => prev.filter((x) => x !== msg.id));
+            setFailedMessageIds((prev) => [...prev, msg.id]);
+            throw err;
+          }
+        });
       }
     },
     [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
+  const markChatRead = useCallback(
+    async (scope: 'picnic' | 'group', scopeId: string, latestIso: string) => {
+      if (!currentUser?.id || !scopeId || !latestIso) return;
+      const latestMs = new Date(latestIso).getTime();
+      if (Number.isNaN(latestMs)) return;
+
+      const key = `${scope === 'picnic' ? 'read_p' : 'read_g'}_${scopeId}_${currentUser.id}`;
+      const existing = db.Settings?.find((s) => String(s.key) === key);
+      const prevMs = existing?.value ? new Date(String(existing.value)).getTime() : 0;
+      if (Number.isFinite(prevMs) && prevMs >= latestMs) return;
+
+      const now = new Date().toISOString();
+      const nextSettings = [...(db.Settings || [])];
+      const idx = nextSettings.findIndex((s) => String(s.key) === key);
+      if (idx >= 0) {
+        nextSettings[idx] = { key, value: latestIso, updated_at: now };
+      } else {
+        nextSettings.push({ key, value: latestIso, updated_at: now });
+      }
+      await persistDb({ ...db, Settings: nextSettings });
+      if (isConnected) {
+        postDriveAction(syncConfig, {
+          action: 'saveSettings',
+          settings: { [key]: latestIso },
+        }).catch(() => {});
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+  );
+
   const deleteMessage = useCallback(
     async (messageId: string) => {
+      const targetMsg = db.Messages.find((m) => m.id === messageId);
+      const matchingPhotos = targetMsg?.image_url
+        ? db.Photos.filter(
+            (p) =>
+              p.picnic_id === targetMsg.picnic_id &&
+              (p.url === targetMsg.image_url || p.thumb_url === targetMsg.image_url)
+          )
+        : [];
+      const photoIds = new Set(matchingPhotos.map((p) => p.id));
+
       await persistDb({
         ...db,
         Messages: db.Messages.filter((m) => m.id !== messageId),
+        Photos: photoIds.size > 0 ? db.Photos.filter((p) => !photoIds.has(p.id)) : db.Photos,
       });
       if (isConnected) {
-        void runSync(() =>
-          postDriveAction(syncConfig, {
+        void runSync(async () => {
+          await postDriveAction(syncConfig, {
             action: 'delete',
             table: 'Messages',
             id: messageId,
             actorId: currentUser?.id || '',
-          })
-        );
+          });
+          for (const p of matchingPhotos) {
+            await postDriveAction(syncConfig, {
+              action: 'delete',
+              table: 'Photos',
+              id: p.id,
+              actorId: currentUser?.id || '',
+            });
+          }
+        });
       }
     },
     [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
@@ -1318,9 +1435,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Group_Messages: [...(db.Group_Messages || []), row] });
       if (isConnected) {
-        void runSync(() =>
-          postDriveAction(syncConfig, { action: 'insert', table: 'Group_Messages', row })
-        );
+        setPendingMessageIds((prev) => [...prev, row.id]);
+        setFailedMessageIds((prev) => prev.filter((x) => x !== row.id));
+        void runSync(async () => {
+          try {
+            await postDriveAction(syncConfig, { action: 'insert', table: 'Group_Messages', row });
+            setPendingMessageIds((prev) => prev.filter((x) => x !== row.id));
+          } catch (err) {
+            setPendingMessageIds((prev) => prev.filter((x) => x !== row.id));
+            setFailedMessageIds((prev) => [...prev, row.id]);
+            throw err;
+          }
+        });
       }
     },
     [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
@@ -1418,9 +1544,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         addSettlement,
         confirmSettlement,
         uploadPhoto,
+        deletePhoto,
         sendMessage,
         deleteMessage,
         togglePinMessage,
+        pendingMessageIds,
+        failedMessageIds,
+        markChatRead,
         createPoll,
         votePoll,
         addActivity,

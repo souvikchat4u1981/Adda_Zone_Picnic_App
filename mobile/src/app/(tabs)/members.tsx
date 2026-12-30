@@ -15,7 +15,7 @@ import { callPhone, openInMaps, openWhatsApp, timeAgo } from '@/lib/locationUtil
 
 export default function MembersScreen() {
   const c = usePalette();
-  const { db, currentUser, registerUser, updateUser, deleteUser, pingUser } = useApp();
+  const { db, currentUser, getSetting, registerUser, updateUser, deleteUser, pingUser } = useApp();
   const isAdmin = currentUser?.role === 'admin';
   const [adding, setAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -237,6 +237,32 @@ export default function MembersScreen() {
 
       {filteredUsers.map((u) => {
         const loc = (db.Live_Locations || []).find((l) => l.user_id === u.id && l.is_sharing);
+        const isMe = currentUser?.id === u.id;
+        const lastSeenIso = getSetting(`last_seen_${u.id}`, '');
+        const lastSeenMs = lastSeenIso ? new Date(lastSeenIso).getTime() : 0;
+        const hasLastSeen = Boolean(lastSeenIso) && !Number.isNaN(lastSeenMs) && lastSeenMs > 0;
+        const isOnlineNow = isMe || (hasLastSeen && Date.now() - lastSeenMs < 10 * 60 * 1000);
+        const tokenStr = String(u.push_token || '').trim();
+        const hasRealPushToken =
+          tokenStr.startsWith('ExponentPushToken[') || tokenStr.startsWith('ExpoPushToken[');
+        const hasJoined = Boolean(String(u.pin || '').trim() || hasRealPushToken);
+        const statusLabel = isOnlineNow
+          ? '🟢 Active'
+          : hasLastSeen
+            ? `🟢 ${timeAgo(lastSeenIso)}`
+            : hasJoined
+              ? '🟡 Joined'
+              : '⚪ Not logged in';
+        const statusBg = isOnlineNow || hasLastSeen
+          ? c.greenSoft
+          : hasJoined
+            ? c.amberSoft
+            : c.cardMuted;
+        const statusColor = isOnlineNow || hasLastSeen
+          ? c.green
+          : hasJoined
+            ? c.amber
+            : c.textMuted;
         return (
           <View
             key={u.id}
@@ -248,9 +274,16 @@ export default function MembersScreen() {
               </Text>
             </View>
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={{ color: c.text, fontWeight: '700', fontSize: 15 }}>
-                {u.family_name || u.name}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <Text style={{ color: c.text, fontWeight: '700', fontSize: 15 }}>
+                  {u.family_name || u.name}
+                </Text>
+                <View style={{ backgroundColor: statusBg, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999 }}>
+                  <Text style={{ color: statusColor, fontSize: 10, fontWeight: '700' }}>
+                    {statusLabel}
+                  </Text>
+                </View>
+              </View>
               <Text style={{ color: c.textSecondary, fontSize: 12 }}>
                 Default: {u.default_adults} Adult{u.default_adults !== 1 ? 's' : ''}
                 {u.default_kids > 0 ? `, ${u.default_kids} Kid${u.default_kids !== 1 ? 's' : ''}` : ''}

@@ -39,8 +39,22 @@ export default function ChatScreen() {
   const c = usePalette();
   const theme = getChatTheme(isDark);
   const insets = useSafeAreaInsets();
-  const { db, currentUser, sendMessage, deleteMessage, uploadPhoto, togglePinMessage, createPoll, votePoll, isConnected, refreshFromDrive } =
-    useApp();
+  const {
+    db,
+    currentUser,
+    sendMessage,
+    deleteMessage,
+    uploadPhoto,
+    togglePinMessage,
+    createPoll,
+    votePoll,
+    isConnected,
+    refreshFromDrive,
+    getSetting,
+    pendingMessageIds,
+    failedMessageIds,
+    markChatRead,
+  } = useApp();
 
   const scrollRef = useRef<any>(null);
   const [text, setText] = useState('');
@@ -48,6 +62,7 @@ export default function ChatScreen() {
   const [uploadingImg, setUploadingImg] = useState(false);
   const [showEmojiTray, setShowEmojiTray] = useState(false);
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
+  const [selectedMsg, setSelectedMsg] = useState<Message | null>(null);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [showPollForm, setShowPollForm] = useState(false);
   const [pollQ, setPollQ] = useState('');
@@ -61,6 +76,7 @@ export default function ChatScreen() {
   const polls = db.Polls.filter((p) => p.picnic_id === id);
 
   const prevCountRef = useRef(0);
+  const lastMarkedReadRef = useRef('');
 
   useEffect(() => {
     if (!isConnected) return;
@@ -69,6 +85,14 @@ export default function ChatScreen() {
     }, 8000);
     return () => clearInterval(timer);
   }, [isConnected, refreshFromDrive]);
+
+  useEffect(() => {
+    if (messages.length === 0 || !currentUser?.id) return;
+    const latestIso = messages[messages.length - 1]?.created_at || '';
+    if (!latestIso || lastMarkedReadRef.current === latestIso) return;
+    lastMarkedReadRef.current = latestIso;
+    void markChatRead('picnic', id, latestIso);
+  }, [currentUser?.id, id, markChatRead, messages]);
 
   useEffect(() => {
     if (messages.length > prevCountRef.current) {
@@ -81,6 +105,25 @@ export default function ChatScreen() {
   }, [messages.length]);
 
   const userName = (uid: string) => db.Users.find((u) => u.id === uid)?.name ?? 'Friend';
+
+  const getMessageReaders = (m: Message): string[] => {
+    const msgMs = new Date(m.created_at).getTime();
+    if (Number.isNaN(msgMs)) return [];
+    return db.Users.filter((u) => {
+      if (u.id === m.sender_id) return false;
+      const wm = getSetting(`read_p_${id}_${u.id}`, '');
+      if (!wm) return false;
+      const wmMs = new Date(wm).getTime();
+      return !Number.isNaN(wmMs) && wmMs >= msgMs;
+    }).map((u) => u.name);
+  };
+
+  const getMessageStatus = (m: Message): 'sending' | 'sent' | 'read' | 'failed' => {
+    if (pendingMessageIds.includes(m.id)) return 'sending';
+    if (failedMessageIds.includes(m.id)) return 'failed';
+    if (getMessageReaders(m).length > 0) return 'read';
+    return 'sent';
+  };
 
   const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
@@ -127,7 +170,7 @@ export default function ChatScreen() {
       setText('');
       const saved = await uploadPhoto({
         picnic_id: id,
-        type: 'gallery',
+        type: 'chat',
         base64: img.base64,
         localUri: img.uri,
         fileName: img.fileName,
@@ -145,44 +188,7 @@ export default function ChatScreen() {
   };
 
   const handleMessageLongPress = (m: Message) => {
-    const canDelete = m.sender_id === currentUser?.id || currentUser?.role === 'admin';
-    const preview = m.text
-      ? m.text.length > 80
-        ? `${m.text.slice(0, 80)}…`
-        : m.text
-      : '📷 Photo';
-
-    const buttons: Array<{ text: string; style?: 'cancel' | 'destructive' | 'default'; onPress?: () => void }> = [
-      { text: 'Reply', onPress: () => setReplyTo(m) },
-      {
-        text: m.is_pinned ? 'Unpin' : 'Pin message',
-        onPress: () => togglePinMessage(m.id),
-      },
-    ];
-
-    if (canDelete) {
-      buttons.push({
-        text: 'Delete message',
-        style: 'destructive',
-        onPress: () => {
-          Alert.alert('Delete message?', 'This will remove the message for everyone.', [
-            { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Delete',
-              style: 'destructive',
-              onPress: () => {
-                if (replyTo?.id === m.id) setReplyTo(null);
-                deleteMessage(m.id);
-              },
-            },
-          ]);
-        },
-      });
-    }
-
-    buttons.push({ text: 'Cancel', style: 'cancel' });
-
-    Alert.alert(userName(m.sender_id), preview, buttons);
+    setSelectedMsg(m);
   };
 
   const handleCreatePoll = async () => {
@@ -351,6 +357,7 @@ export default function ChatScreen() {
                   showSender={isFirstInGroup}
                   isFirstInGroup={isFirstInGroup}
                   isPinned={m.is_pinned}
+                  status={mine ? getMessageStatus(m) : 'sent'}
                   replyTo={
                     repliedMsg
                       ? { senderName: userName(repliedMsg.sender_id), text: repliedMsg.text || '📷 Photo' }
@@ -470,6 +477,119 @@ export default function ChatScreen() {
           </Pressable>
         </View>
       </View>
+
+      {/* Message action sheet (avoids Android Alert 3-button limit) */}
+      <Modal
+        visible={Boolean(selectedMsg)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSelectedMsg(null)}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={() => setSelectedMsg(null)}>
+          {selectedMsg ? (() => {
+            const m = selectedMsg;
+            const canDelete = m.sender_id === currentUser?.id || currentUser?.role === 'admin';
+            const readers = getMessageReaders(m);
+            const preview = m.text
+              ? m.text.length > 90
+                ? `${m.text.slice(0, 90)}…`
+                : m.text
+              : '📷 Photo';
+            return (
+              <Pressable
+                style={[
+                  styles.sheetCard,
+                  { backgroundColor: c.card, borderColor: c.border, paddingBottom: Math.max(insets.bottom, 14) },
+                ]}
+                onPress={(e) => e.stopPropagation()}
+              >
+                <Text style={[styles.sheetTitle, { color: c.text }]}>{userName(m.sender_id)}</Text>
+                <Text style={{ color: c.textMuted, fontSize: 12, marginBottom: 8 }} numberOfLines={2}>
+                  {preview}
+                </Text>
+
+                <Pressable
+                  style={styles.sheetRow}
+                  onPress={() => {
+                    setSelectedMsg(null);
+                    Alert.alert(
+                      'Message Info',
+                      readers.length > 0
+                        ? `Read by (${readers.length}):\n${readers.join(', ')}`
+                        : pendingMessageIds.includes(m.id)
+                          ? 'Still saving to Google Sheet…'
+                          : failedMessageIds.includes(m.id)
+                            ? 'Failed to save to Google Sheet.'
+                            : 'Saved in Google Sheet.\nNot read by anyone yet.'
+                    );
+                  }}
+                >
+                  <Ionicons name="checkmark-done-outline" size={20} color="#3B82F6" />
+                  <Text style={[styles.sheetRowText, { color: c.text }]}>
+                    Read info ({readers.length})
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={styles.sheetRow}
+                  onPress={() => {
+                    setReplyTo(m);
+                    setSelectedMsg(null);
+                  }}
+                >
+                  <Ionicons name="arrow-undo-outline" size={20} color={c.text} />
+                  <Text style={[styles.sheetRowText, { color: c.text }]}>Reply</Text>
+                </Pressable>
+
+                <Pressable
+                  style={styles.sheetRow}
+                  onPress={() => {
+                    setSelectedMsg(null);
+                    togglePinMessage(m.id);
+                  }}
+                >
+                  <Ionicons name="pin-outline" size={20} color={c.text} />
+                  <Text style={[styles.sheetRowText, { color: c.text }]}>
+                    {m.is_pinned ? 'Unpin message' : 'Pin message'}
+                  </Text>
+                </Pressable>
+
+                {canDelete ? (
+                  <Pressable
+                    style={styles.sheetRow}
+                    onPress={() => {
+                      setSelectedMsg(null);
+                      Alert.alert('Delete message?', 'This will remove the message for everyone.', [
+                        { text: 'Cancel', style: 'cancel' },
+                        {
+                          text: 'Delete',
+                          style: 'destructive',
+                          onPress: () => {
+                            if (replyTo?.id === m.id) setReplyTo(null);
+                            deleteMessage(m.id);
+                          },
+                        },
+                      ]);
+                    }}
+                  >
+                    <Ionicons name="trash-outline" size={20} color="#EF4444" />
+                    <Text style={[styles.sheetRowText, { color: '#EF4444', fontWeight: '700' }]}>
+                      Delete message
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  style={[styles.sheetRow, { justifyContent: 'center', marginTop: 4 }]}
+                  onPress={() => setSelectedMsg(null)}
+                >
+                  <Text style={{ color: c.textMuted, fontWeight: '700', fontSize: 14 }}>Cancel</Text>
+                </Pressable>
+              </Pressable>
+            );
+          })() : null}
+        </Pressable>
+      </Modal>
 
       {/* Full-screen photo viewer */}
       <Modal
@@ -638,4 +758,24 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    justifyContent: 'flex-end',
+  },
+  sheetCard: {
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopWidth: 1,
+    paddingHorizontal: 18,
+    paddingTop: 14,
+  },
+  sheetTitle: { fontSize: 15, fontWeight: '800', marginBottom: 2 },
+  sheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 12,
+  },
+  sheetRowText: { fontSize: 15, fontWeight: '600' },
 });

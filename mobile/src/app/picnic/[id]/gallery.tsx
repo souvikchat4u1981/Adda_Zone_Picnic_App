@@ -5,6 +5,7 @@ import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -22,10 +23,12 @@ export default function GalleryScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const c = usePalette();
   const insets = useSafeAreaInsets();
-  const { db, uploadPhoto, isConnected } = useApp();
+  const { db, currentUser, uploadPhoto, deletePhoto, isConnected } = useApp();
+  const isAdmin = currentUser?.role === 'admin';
 
   const [tab, setTab] = useState<PhotoType>('gallery');
   const [uploading, setUploading] = useState(false);
+  const [viewerUrl, setViewerUrl] = useState<string | null>(null);
 
   const photos = db.Photos.filter((p) => p.picnic_id === id && p.type === tab);
 
@@ -111,16 +114,54 @@ export default function GalleryScreen() {
         </View>
       ) : (
         <View style={styles.grid}>
-          {photos.map((ph) => (
-            <View
-              key={ph.id}
-              style={[styles.photoTile, { backgroundColor: c.card, borderColor: c.border }]}
-            >
-              <Image source={{ uri: ph.thumb_url || ph.url }} style={styles.img} contentFit="cover" />
-            </View>
-          ))}
+          {photos.map((ph) => {
+            const canDelete = isAdmin || ph.uploaded_by === currentUser?.id || !ph.uploaded_by;
+            return (
+              <Pressable
+                key={ph.id}
+                onPress={() => setViewerUrl(ph.thumb_url || ph.url)}
+                style={[styles.photoTile, { backgroundColor: c.card, borderColor: c.border }]}
+              >
+                <Image source={{ uri: ph.thumb_url || ph.url }} style={styles.img} contentFit="cover" />
+                {canDelete ? (
+                  <Pressable
+                    onPress={() =>
+                      Alert.alert('Delete photo?', 'Remove this photo from the event gallery?', [
+                        { text: 'Cancel', style: 'cancel' },
+                        {
+                          text: 'Delete',
+                          style: 'destructive',
+                          onPress: () => deletePhoto(ph.id),
+                        },
+                      ])
+                    }
+                    hitSlop={8}
+                    style={styles.deleteBtn}
+                  >
+                    <Ionicons name="trash-outline" size={16} color="#fff" />
+                  </Pressable>
+                ) : null}
+              </Pressable>
+            );
+          })}
         </View>
       )}
+
+      <Modal
+        visible={Boolean(viewerUrl)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setViewerUrl(null)}
+      >
+        <View style={styles.viewerBackdrop}>
+          <Pressable onPress={() => setViewerUrl(null)} style={styles.viewerClose}>
+            <Ionicons name="close" size={28} color="#FFFFFF" />
+          </Pressable>
+          {viewerUrl ? (
+            <Image source={{ uri: viewerUrl }} style={styles.viewerImage} contentFit="contain" />
+          ) : null}
+        </View>
+      </Modal>
     </ScrollView>
   );
 }
@@ -153,4 +194,32 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   img: { width: '100%', height: '100%' },
+  deleteBtn: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(220, 38, 38, 0.88)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  viewerBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.92)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  viewerClose: {
+    position: 'absolute',
+    top: 48,
+    right: 18,
+    zIndex: 10,
+    padding: 8,
+  },
+  viewerImage: {
+    width: '100%',
+    height: '80%',
+  },
 });

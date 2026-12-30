@@ -41,10 +41,25 @@ export default function SubGroupDetailScreen() {
   const c = usePalette();
   const theme = getChatTheme(isDark);
   const insets = useSafeAreaInsets();
-  const { db, currentUser, sendGroupMessage, deleteGroupMessage, toggleGroupMember, pingUser, addReminder, isConnected, refreshFromDrive } = useApp();
+  const {
+    db,
+    currentUser,
+    sendGroupMessage,
+    deleteGroupMessage,
+    toggleGroupMember,
+    pingUser,
+    addReminder,
+    isConnected,
+    refreshFromDrive,
+    getSetting,
+    pendingMessageIds,
+    failedMessageIds,
+    markChatRead,
+  } = useApp();
 
   const scrollRef = useRef<any>(null);
   const prevCountRef = useRef(0);
+  const lastMarkedReadRef = useRef('');
   const [tab, setTab] = useState<'chat' | 'members'>('chat');
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
@@ -72,6 +87,14 @@ export default function SubGroupDetailScreen() {
     prevCountRef.current = messages.length;
   }, [messages.length, tab]);
 
+  useEffect(() => {
+    if (tab !== 'chat' || messages.length === 0 || !currentUser?.id) return;
+    const latestIso = messages[messages.length - 1]?.created_at || '';
+    if (!latestIso || lastMarkedReadRef.current === latestIso) return;
+    lastMarkedReadRef.current = latestIso;
+    void markChatRead('group', id, latestIso);
+  }, [currentUser?.id, id, markChatRead, messages, tab]);
+
   if (!group) {
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: c.bg }}>
@@ -82,6 +105,25 @@ export default function SubGroupDetailScreen() {
 
   const memberIds: string[] = JSON.parse(group.member_ids_json || '[]');
   const userName = (uid: string) => db.Users.find((u) => u.id === uid)?.name ?? 'Friend';
+
+  const getMessageReaders = (m: { sender_id: string; created_at: string }): string[] => {
+    const msgMs = new Date(m.created_at).getTime();
+    if (Number.isNaN(msgMs)) return [];
+    return db.Users.filter((u) => {
+      if (u.id === m.sender_id || !memberIds.includes(u.id)) return false;
+      const wm = getSetting(`read_g_${id}_${u.id}`, '');
+      if (!wm) return false;
+      const wmMs = new Date(wm).getTime();
+      return !Number.isNaN(wmMs) && wmMs >= msgMs;
+    }).map((u) => u.name);
+  };
+
+  const getMessageStatus = (m: { id: string; sender_id: string; created_at: string }): 'sending' | 'sent' | 'read' | 'failed' => {
+    if (pendingMessageIds.includes(m.id)) return 'sending';
+    if (failedMessageIds.includes(m.id)) return 'failed';
+    if (getMessageReaders(m).length > 0) return 'read';
+    return 'sent';
+  };
 
   const handleSend = async () => {
     if (!text.trim() || sending) return;
@@ -95,21 +137,45 @@ export default function SubGroupDetailScreen() {
     }
   };
 
-  const handleMessageLongPress = (m: { id: string; sender_id: string; text: string }) => {
+  const handleMessageLongPress = (m: { id: string; sender_id: string; text: string; created_at: string }) => {
     const canDelete = m.sender_id === currentUser?.id || currentUser?.role === 'admin';
-    if (!canDelete) return;
-    Alert.alert(
-      'Delete message?',
-      m.text.length > 80 ? `${m.text.slice(0, 80)}…` : m.text,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: () => deleteGroupMessage(m.id),
+    const readers = getMessageReaders(m);
+    const preview = m.text.length > 80 ? `${m.text.slice(0, 80)}…` : m.text;
+    const buttons: Array<{ text: string; style?: 'cancel' | 'destructive' | 'default'; onPress?: () => void }> = [
+      {
+        text: `Read info (${readers.length})`,
+        onPress: () => {
+          Alert.alert(
+            'Message Info',
+            readers.length > 0
+              ? `Read by (${readers.length}):\n${readers.join(', ')}`
+              : pendingMessageIds.includes(m.id)
+                ? 'Still saving to Google Sheet…'
+                : failedMessageIds.includes(m.id)
+                  ? 'Failed to save to Google Sheet.'
+                  : 'Saved in Google Sheet.\nNot read by anyone yet.'
+          );
         },
-      ]
-    );
+      },
+    ];
+    if (canDelete) {
+      buttons.push({
+        text: 'Delete message',
+        style: 'destructive',
+        onPress: () => {
+          Alert.alert('Delete message?', preview, [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Delete',
+              style: 'destructive',
+              onPress: () => deleteGroupMessage(m.id),
+            },
+          ]);
+        },
+      });
+    }
+    buttons.push({ text: 'Cancel', style: 'cancel' });
+    Alert.alert(userName(m.sender_id), preview, buttons);
   };
 
   const handlePing = async (targetUserId: string, name: string) => {
@@ -235,6 +301,7 @@ export default function SubGroupDetailScreen() {
                       isMine={mine}
                       showSender={isFirstInGroup}
                       isFirstInGroup={isFirstInGroup}
+                      status={mine ? getMessageStatus(m) : 'sent'}
                       theme={theme}
                       isDark={isDark}
                       onLongPress={() => handleMessageLongPress(m)}
