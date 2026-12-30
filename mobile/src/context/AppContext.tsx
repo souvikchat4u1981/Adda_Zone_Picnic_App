@@ -238,7 +238,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         const rawWsDb = await AsyncStorage.getItem(`${STORAGE_DB_PREFIX}${loadedActiveId}`);
         if (rawWsDb) {
-          setDb(JSON.parse(rawWsDb));
+          try {
+            const parsedDb = JSON.parse(rawWsDb);
+            if (parsedDb && typeof parsedDb === 'object' && Array.isArray(parsedDb.Users)) {
+              setDb(parsedDb);
+            } else {
+              setDb(loadedActiveId === DEFAULT_WORKSPACE.id ? DEMO_DB : createEmptyDb(loadedWs.find((w) => w.id === loadedActiveId)?.name));
+            }
+          } catch {
+            setDb(loadedActiveId === DEFAULT_WORKSPACE.id ? DEMO_DB : createEmptyDb(loadedWs.find((w) => w.id === loadedActiveId)?.name));
+          }
         } else if (loadedActiveId === DEFAULT_WORKSPACE.id) {
           setDb(DEMO_DB);
         } else {
@@ -363,8 +372,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const getSetting = useCallback(
     (key: string, fallback = '') => {
-      const row = db.Settings?.find((s) => s.key === key);
-      return row?.value ?? fallback;
+      const row = db.Settings?.find((s) => String(s.key) === key);
+      if (row === undefined || row.value === undefined || row.value === null) return fallback;
+      return String(row.value);
     },
     [db.Settings]
   );

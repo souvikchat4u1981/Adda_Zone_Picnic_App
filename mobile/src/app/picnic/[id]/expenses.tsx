@@ -36,6 +36,8 @@ export default function ExpensesScreen() {
     setBusyKey(key);
     try {
       await fn();
+    } catch (err) {
+      Alert.alert('Error', err instanceof Error ? err.message : 'Something went wrong.');
     } finally {
       setBusyKey(null);
     }

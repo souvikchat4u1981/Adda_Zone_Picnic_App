@@ -30,7 +30,11 @@ export function round2(value: number): number {
 
 export function getEffectiveHeads(rsvp: RSVP | undefined, kidShareRatio: number): number {
   if (!rsvp || rsvp.status === 'not_going') return 0;
-  return rsvp.adults_count + rsvp.guests_count + rsvp.kids_count * kidShareRatio;
+  const adults = Number(rsvp.adults_count) || 0;
+  const guests = Number(rsvp.guests_count) || 0;
+  const kids = Number(rsvp.kids_count) || 0;
+  const ratio = Number(kidShareRatio);
+  return adults + guests + kids * (Number.isFinite(ratio) ? ratio : 0.5);
 }
 
 export function computeSplits(params: {
@@ -58,7 +62,10 @@ export function computeSplits(params: {
   } else if (splitType === 'adults_only') {
     weights = memberIds.map((userId) => {
       const r = rsvps.find((x) => x.user_id === userId);
-      const w = r && r.status !== 'not_going' ? r.adults_count + r.guests_count : 1;
+      const w =
+        r && r.status !== 'not_going'
+          ? (Number(r.adults_count) || 0) + (Number(r.guests_count) || 0)
+          : 1;
       return { userId, weight: Math.max(w, 0) };
     });
   } else {
@@ -172,7 +179,9 @@ export function computeMinimumTransfers(balances: MemberBalance[]): TransferSugg
 }
 
 export function formatINR(amount: number): string {
-  const abs = Math.abs(amount);
-  const sign = amount < 0 ? '-' : '';
+  const num = Number(amount);
+  if (!Number.isFinite(num)) return '₹0';
+  const abs = Math.abs(num);
+  const sign = num < 0 ? '-' : '';
   return `${sign}₹${abs.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 }

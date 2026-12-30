@@ -18,9 +18,9 @@ export function AppUpdateBanner() {
   const c = usePalette();
   const [dismissedVersion, setDismissedVersion] = useState<string>('');
 
-  const latestVersion = getSetting('latest_app_version', '').trim();
-  const rawApkUrl = getSetting('apk_download_url', '').trim();
-  const updateNotes = getSetting('update_notes', '').trim();
+  const latestVersion = String(getSetting('latest_app_version', '') ?? '').trim();
+  const rawApkUrl = String(getSetting('apk_download_url', '') ?? '').trim();
+  const updateNotes = String(getSetting('update_notes', '') ?? '').trim();
   const downloadUrl = normalizeApkDownloadUrl(rawApkUrl);
 
   const hasUpdate =
