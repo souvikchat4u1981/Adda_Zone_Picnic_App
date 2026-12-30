@@ -41,7 +41,7 @@ export default function SubGroupDetailScreen() {
   const c = usePalette();
   const theme = getChatTheme(isDark);
   const insets = useSafeAreaInsets();
-  const { db, currentUser, sendGroupMessage, toggleGroupMember, pingUser, addReminder, isConnected, refreshFromDrive } = useApp();
+  const { db, currentUser, sendGroupMessage, deleteGroupMessage, toggleGroupMember, pingUser, addReminder, isConnected, refreshFromDrive } = useApp();
 
   const scrollRef = useRef<any>(null);
   const prevCountRef = useRef(0);
@@ -93,6 +93,23 @@ export default function SubGroupDetailScreen() {
     } finally {
       setSending(false);
     }
+  };
+
+  const handleMessageLongPress = (m: { id: string; sender_id: string; text: string }) => {
+    const canDelete = m.sender_id === currentUser?.id || currentUser?.role === 'admin';
+    if (!canDelete) return;
+    Alert.alert(
+      'Delete message?',
+      m.text.length > 80 ? `${m.text.slice(0, 80)}…` : m.text,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => deleteGroupMessage(m.id),
+        },
+      ]
+    );
   };
 
   const handlePing = async (targetUserId: string, name: string) => {
@@ -220,6 +237,7 @@ export default function SubGroupDetailScreen() {
                       isFirstInGroup={isFirstInGroup}
                       theme={theme}
                       isDark={isDark}
+                      onLongPress={() => handleMessageLongPress(m)}
                     />
                   </React.Fragment>
                 );

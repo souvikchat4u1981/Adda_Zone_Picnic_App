@@ -92,6 +92,7 @@ interface AppContextValue {
     caption?: string;
   }) => Promise<Photo>;
   sendMessage: (picnic_id: string, text: string, is_pinned?: boolean, reply_to_id?: string, image_url?: string) => Promise<void>;
+  deleteMessage: (messageId: string) => Promise<void>;
   togglePinMessage: (messageId: string) => Promise<void>;
   createPoll: (picnic_id: string, question: string, options: string[]) => Promise<void>;
   votePoll: (pollId: string, optionIndex: number) => Promise<void>;
@@ -118,6 +119,7 @@ interface AppContextValue {
   }) => Promise<SubGroup>;
   toggleGroupMember: (groupId: string, userId: string) => Promise<void>;
   sendGroupMessage: (groupId: string, text: string) => Promise<void>;
+  deleteGroupMessage: (messageId: string) => Promise<void>;
   pingUser: (targetUserId: string, message: string, picnicId?: string, groupId?: string) => Promise<void>;
 }
 
@@ -960,6 +962,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
+  const deleteMessage = useCallback(
+    async (messageId: string) => {
+      await persistDb({
+        ...db,
+        Messages: db.Messages.filter((m) => m.id !== messageId),
+      });
+      if (isConnected) {
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'delete',
+            table: 'Messages',
+            id: messageId,
+            actorId: currentUser?.id || '',
+          })
+        );
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
+  );
+
   const togglePinMessage = useCallback(
     async (messageId: string) => {
       const target = db.Messages.find((m) => m.id === messageId);
@@ -1294,6 +1316,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
+  const deleteGroupMessage = useCallback(
+    async (messageId: string) => {
+      await persistDb({
+        ...db,
+        Group_Messages: (db.Group_Messages || []).filter((m) => m.id !== messageId),
+      });
+      if (isConnected) {
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'delete',
+            table: 'Group_Messages',
+            id: messageId,
+            actorId: currentUser?.id || '',
+          })
+        );
+      }
+    },
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
+  );
+
   const pingUser = useCallback(
     async (targetUserId: string, message: string, picnicId = '', groupId = '') => {
       const target = db.Users.find((u) => u.id === targetUserId);
@@ -1367,6 +1409,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         confirmSettlement,
         uploadPhoto,
         sendMessage,
+        deleteMessage,
         togglePinMessage,
         createPoll,
         votePoll,
@@ -1380,6 +1423,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         createSubGroup,
         toggleGroupMember,
         sendGroupMessage,
+        deleteGroupMessage,
         pingUser,
       }}
     >

@@ -39,7 +39,7 @@ export default function ChatScreen() {
   const c = usePalette();
   const theme = getChatTheme(isDark);
   const insets = useSafeAreaInsets();
-  const { db, currentUser, sendMessage, uploadPhoto, togglePinMessage, createPoll, votePoll, isConnected, refreshFromDrive } =
+  const { db, currentUser, sendMessage, deleteMessage, uploadPhoto, togglePinMessage, createPoll, votePoll, isConnected, refreshFromDrive } =
     useApp();
 
   const scrollRef = useRef<any>(null);
@@ -145,18 +145,44 @@ export default function ChatScreen() {
   };
 
   const handleMessageLongPress = (m: Message) => {
-    Alert.alert(
-      userName(m.sender_id),
-      m.text.length > 80 ? `${m.text.slice(0, 80)}…` : m.text,
-      [
-        { text: 'Reply', onPress: () => setReplyTo(m) },
-        {
-          text: m.is_pinned ? 'Unpin' : 'Pin message',
-          onPress: () => togglePinMessage(m.id),
+    const canDelete = m.sender_id === currentUser?.id || currentUser?.role === 'admin';
+    const preview = m.text
+      ? m.text.length > 80
+        ? `${m.text.slice(0, 80)}…`
+        : m.text
+      : '📷 Photo';
+
+    const buttons: Array<{ text: string; style?: 'cancel' | 'destructive' | 'default'; onPress?: () => void }> = [
+      { text: 'Reply', onPress: () => setReplyTo(m) },
+      {
+        text: m.is_pinned ? 'Unpin' : 'Pin message',
+        onPress: () => togglePinMessage(m.id),
+      },
+    ];
+
+    if (canDelete) {
+      buttons.push({
+        text: 'Delete message',
+        style: 'destructive',
+        onPress: () => {
+          Alert.alert('Delete message?', 'This will remove the message for everyone.', [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Delete',
+              style: 'destructive',
+              onPress: () => {
+                if (replyTo?.id === m.id) setReplyTo(null);
+                deleteMessage(m.id);
+              },
+            },
+          ]);
         },
-        { text: 'Cancel', style: 'cancel' },
-      ]
-    );
+      });
+    }
+
+    buttons.push({ text: 'Cancel', style: 'cancel' });
+
+    Alert.alert(userName(m.sender_id), preview, buttons);
   };
 
   const handleCreatePoll = async () => {
