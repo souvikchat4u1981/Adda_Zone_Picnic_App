@@ -3,6 +3,7 @@ import { Image } from 'expo-image';
 import { router } from 'expo-router';
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Platform,
@@ -15,13 +16,15 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { APP_VERSION } from '@/constants/config';
 import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
 
 export default function LoginScreen() {
   const c = usePalette();
-  const { db, loginAs, registerUser, updateUser, isConnected } = useApp();
+  const { db, loginAs, registerUser, updateUser, isConnected, syncing, lastError, refreshFromDrive } = useApp();
   const [creating, setCreating] = useState(false);
+  const [joining, setJoining] = useState(false);
   const [name, setName] = useState('');
   const [familyName, setFamilyName] = useState('');
   const [phone, setPhone] = useState('');
@@ -30,6 +33,17 @@ export default function LoginScreen() {
   const [pinPromptUserId, setPinPromptUserId] = useState<string | null>(null);
   const [pinMode, setPinMode] = useState<'set' | 'verify'>('verify');
   const [enteredPin, setEnteredPin] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const filteredUsers = db.Users.filter((u) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      String(u.name ?? '').toLowerCase().includes(q) ||
+      String(u.family_name ?? '').toLowerCase().includes(q) ||
+      String(u.phone ?? '').toLowerCase().includes(q)
+    );
+  });
 
   const handleSelect = async (userId: string) => {
     const target = db.Users.find((u) => u.id === userId);
@@ -93,6 +107,8 @@ export default function LoginScreen() {
       setCreating(false);
       return;
     }
+    if (joining) return;
+    setJoining(true);
     try {
       await registerUser({
         name: cleanName,
@@ -107,6 +123,8 @@ export default function LoginScreen() {
       router.replace('/(tabs)');
     } catch (err) {
       Alert.alert('Error', err instanceof Error ? err.message : 'Could not join.');
+    } finally {
+      setJoining(false);
     }
   };
 
@@ -140,7 +158,34 @@ export default function LoginScreen() {
           </View>
         </View>
 
-        {!creating && db.Users.length > 0 ? (
+        {isConnected && syncing && db.Users.length === 0 ? (
+          <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border, alignItems: 'center', paddingVertical: 36 }]}>
+            <ActivityIndicator size="large" color={c.primary} />
+            <Text style={[styles.sectionTitle, { color: c.text, marginTop: 6 }]}>
+              Loading group profiles…
+            </Text>
+            <Text style={{ color: c.textSecondary, fontSize: 13, textAlign: 'center' }}>
+              Fetching members from Google Drive. Please wait a moment before adding a new profile.
+            </Text>
+          </View>
+        ) : isConnected && lastError && db.Users.length === 0 && !creating ? (
+          <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border, alignItems: 'center', paddingVertical: 28 }]}>
+            <Text style={{ fontSize: 32 }}>⚠️</Text>
+            <Text style={[styles.sectionTitle, { color: c.text }]}>Could not load profiles</Text>
+            <Text style={{ color: c.textSecondary, fontSize: 13, textAlign: 'center' }}>
+              {lastError}
+            </Text>
+            <Pressable
+              onPress={() => refreshFromDrive()}
+              style={[styles.primaryBtn, { backgroundColor: c.primary, width: '100%' }]}
+            >
+              <Text style={{ color: '#fff', fontWeight: '700' }}>↻ Retry Loading</Text>
+            </Pressable>
+            <Pressable onPress={() => setCreating(true)} style={styles.textBtn}>
+              <Text style={{ color: c.textSecondary, fontWeight: '600' }}>Create New Profile Instead</Text>
+            </Pressable>
+          </View>
+        ) : !creating && db.Users.length > 0 ? (
           <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
             <Text style={[styles.sectionTitle, { color: c.text }]}>Pick Your Profile</Text>
             {pinPromptUserId ? (
@@ -179,7 +224,32 @@ export default function LoginScreen() {
               </View>
             ) : (
               <>
-                {db.Users.map((u) => (
+                <View
+                  style={[
+                    styles.searchWrap,
+                    { backgroundColor: c.bg, borderColor: c.border },
+                  ]}
+                >
+                  <TextInput
+                    placeholder="Search your name, family or phone..."
+                    placeholderTextColor={c.textMuted}
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                    style={[styles.searchInput, { color: c.text }]}
+                  />
+                  {searchQuery ? (
+                    <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+                      <Text style={{ color: c.textMuted, fontWeight: '700', fontSize: 15 }}>✕</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {filteredUsers.length === 0 ? (
+                  <Text style={{ color: c.textMuted, fontSize: 13, textAlign: 'center', paddingVertical: 12 }}>
+                    No profile matched "{searchQuery}". Tap below to create a new one.
+                  </Text>
+                ) : (
+                  filteredUsers.map((u) => (
                   <Pressable
                     key={u.id}
                     onPress={() => handleSelect(u.id)}
@@ -202,7 +272,8 @@ export default function LoginScreen() {
                     </View>
                     <Text style={{ color: c.primary, fontWeight: '700' }}>Enter →</Text>
                   </Pressable>
-                ))}
+                  ))
+                )}
 
                 <Pressable
                   onPress={() => setCreating(true)}
@@ -258,14 +329,26 @@ export default function LoginScreen() {
                 />
               </View>
             </View>
-            <Pressable onPress={handleJoin} style={[styles.primaryBtn, { backgroundColor: c.primary }]}>
-              <Text style={{ color: c.primaryText, fontWeight: '700', fontSize: 15 }}>Join & Continue</Text>
+            <Pressable
+              disabled={joining}
+              onPress={handleJoin}
+              style={[styles.primaryBtn, { backgroundColor: c.primary, opacity: joining ? 0.65 : 1 }]}
+            >
+              {joining ? (
+                <ActivityIndicator size="small" color={c.primaryText} />
+              ) : (
+                <Text style={{ color: c.primaryText, fontWeight: '700', fontSize: 15 }}>Join & Continue</Text>
+              )}
             </Pressable>
             <Pressable onPress={() => setCreating(false)} style={styles.textBtn}>
               <Text style={{ color: c.textSecondary, fontWeight: '600' }}>← Back to profiles</Text>
             </Pressable>
           </View>
         )}
+
+        <Text style={{ color: c.textMuted, fontSize: 12, textAlign: 'center' }}>
+          Version {APP_VERSION}
+        </Text>
       </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -302,6 +385,14 @@ const styles = StyleSheet.create({
   primaryBtn: { paddingVertical: 14, borderRadius: 12, alignItems: 'center' },
   textBtn: { paddingVertical: 10, alignItems: 'center' },
   input: { borderWidth: 1, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 11, fontSize: 15 },
+  searchWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+  },
+  searchInput: { flex: 1, paddingVertical: 9, fontSize: 14 },
   row: { flexDirection: 'row', gap: 12 },
   label: { fontSize: 12, fontWeight: '600', marginBottom: 4 },
 });

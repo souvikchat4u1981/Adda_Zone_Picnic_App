@@ -3,6 +3,8 @@ import { StatusBar } from 'expo-status-bar';
 import React from 'react';
 import { useColorScheme } from 'react-native';
 
+import { AppUpdateBanner } from '@/components/AppUpdateBanner';
+import { SyncStatusBanner } from '@/components/SyncStatusBanner';
 import { AppProvider } from '@/context/AppContext';
 import { Palette } from '@/constants/palette';
 
@@ -39,6 +41,8 @@ export default function RootLayout() {
         <Stack.Screen name="picnic/[id]/gallery" options={{ title: 'Photos & Spots' }} />
         <Stack.Screen name="picnic/[id]/chat" options={{ title: 'Group Chat & Polls' }} />
       </Stack>
+      <SyncStatusBanner />
+      <AppUpdateBanner />
     </AppProvider>
   );
 }

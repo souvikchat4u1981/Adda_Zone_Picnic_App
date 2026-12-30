@@ -15,10 +15,19 @@ import { timeAgo } from '@/lib/locationUtils';
 
 function actionEmoji(action: string): string {
   const a = action.toLowerCase();
-  if (a.includes('delete')) return '🗑️';
+  if (a.includes('delete') || a.includes('removed')) return '🗑️';
+  if (a.includes('re-split') || a.includes('split')) return '⚖️';
+  if (a.includes('payment')) return '💸';
   if (a.includes('expense')) return '💰';
+  if (a.includes('rsvp')) return '🙋';
   if (a.includes('photo')) return '📸';
   if (a.includes('event')) return '🧺';
+  if (a.includes('poll')) return '📊';
+  if (a.includes('group')) return '👥';
+  if (a.includes('alert') || a.includes('ping')) return '📢';
+  if (a.includes('member')) return '👤';
+  if (a.includes('pin')) return '📌';
+  if (a.includes('plan')) return '🗓️';
   if (a.includes('edit') || a.includes('update')) return '✏️';
   return '✅';
 }

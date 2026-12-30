@@ -103,6 +103,182 @@ function setup() {
   };
 }
 
+/**
+ * One-time helper: Run `cleanupActivityLog` from Apps Script editor
+ * to clean up old messy/duplicate rows in the Activity_Log tab.
+ */
+function cleanupActivityLog() {
+  _reqRootFolder = null;
+  _reqSpreadsheet = null;
+  _reqSheets = {};
+
+  const sheet = getCachedSheet_('Activity_Log');
+  const headers = TABLES.Activity_Log;
+  const rows = readTable_('Activity_Log');
+  if (rows.length === 0) return { before: 0, after: 0 };
+
+  const users = readTable_('Users');
+  const expenses = readTable_('Expenses');
+  const picnics = readTable_('Picnics');
+  const groups = readTable_('Sub_Groups');
+  const polls = readTable_('Polls');
+  const activities = readTable_('Activities');
+
+  const nameMap = {};
+  users.forEach((u) => { nameMap[String(u.id)] = String(u.name || 'Member'); });
+  const expMap = {};
+  expenses.forEach((e) => { expMap[String(e.id)] = String(e.title || 'Expense') + (e.total_amount !== undefined ? ' (₹' + e.total_amount + ')' : ''); });
+  const picnicMap = {};
+  picnics.forEach((p) => { picnicMap[String(p.id)] = String(p.title || 'Event'); });
+  const groupMap = {};
+  groups.forEach((g) => { groupMap[String(g.id)] = String(g.name || 'Group'); });
+  const pollMap = {};
+  polls.forEach((pl) => { pollMap[String(pl.id)] = String(pl.question || 'Poll'); });
+  const actMap = {};
+  activities.forEach((a) => { actMap[String(a.id)] = String(a.title || 'Activity'); });
+
+  const normalizeRow = (r) => {
+    let actorId = String(r.actor_id || '');
+    let actorName = String(r.actor_name || 'Member');
+    if (actorId && nameMap[actorId]) actorName = nameMap[actorId];
+
+    let action = String(r.action || '').trim();
+    let details = String(r.details || '').trim();
+
+    // Strip legacy "TableName: " prefixes
+    const prefixMatch = details.match(/^(Users|Picnics|RSVPs|Expenses|Settlements|Photos|Polls|Activities|Reminders|Sub_Groups):\s*(.*)$/);
+    const tableHint = prefixMatch ? prefixMatch[1] : '';
+    let body = prefixMatch ? prefixMatch[2].trim() : details;
+
+    if (tableHint === 'RSVPs') {
+      body = body.replace(/^RSVP:\s*/i, '');
+      body = body.replace(/(\d+)A,\s*(\d+)K/i, '$1 Adults, $2 Kids');
+      action = 'updated RSVP';
+      details = actorName !== 'Member' ? (actorName + ': ' + body) : body;
+    } else if (tableHint === 'Expenses') {
+      if (action === 'deleted expense' && /^e_/.test(body)) {
+        details = expMap[body] || 'Expense';
+      } else {
+        details = body;
+      }
+    } else if (tableHint === 'Users') {
+      if (action === 'added') action = 'added member';
+      if (action === 'edited') action = 'updated member';
+      if (action === 'deleted') {
+        action = 'removed member';
+        details = nameMap[body] || (body.indexOf('u_') === 0 ? 'Member' : body);
+      } else {
+        details = body;
+      }
+    } else if (tableHint === 'Picnics') {
+      if (action === 'edited') action = 'updated event';
+      if (action === 'deleted') {
+        action = 'deleted event';
+        details = picnicMap[body] || (body.indexOf('p_') === 0 ? 'Event' : body);
+      } else {
+        details = body;
+      }
+    } else if (tableHint === 'Sub_Groups') {
+      if (action === 'added') action = 'created group';
+      if (action === 'edited') action = 'updated group';
+      details = groupMap[body] || body;
+    } else if (tableHint === 'Polls') {
+      if (action === 'added') action = 'created poll';
+      if (action === 'edited') action = 'voted in poll';
+      details = pollMap[body] || body;
+    } else if (tableHint === 'Activities') {
+      if (action === 'added') action = 'added plan';
+      if (action === 'edited') action = 'updated plan';
+      if (action === 'deleted') action = 'removed plan';
+      details = actMap[body] || body;
+    } else if (tableHint === 'Settlements') {
+      if (action === 'added') action = 'recorded payment';
+      if (action === 'edited') action = 'confirmed payment';
+      details = body.indexOf('st_') === 0 ? 'Payment' : body;
+    } else if (tableHint === 'Photos') {
+      details = body === 'cover' ? 'cover photo' : body === 'spot' ? 'spot photo' : body === 'gallery' ? 'gallery photo' : body;
+    } else {
+      details = body;
+    }
+
+    return {
+      id: r.id || Utilities.getUuid(),
+      picnic_id: r.picnic_id || '',
+      actor_id: actorId,
+      actor_name: actorName,
+      action: action,
+      details: details,
+      created_at: r.created_at || new Date().toISOString(),
+    };
+  };
+
+  const cleaned = [];
+  for (let i = 0; i < rows.length; i++) {
+    const curr = normalizeRow(rows[i]);
+    const currTime = new Date(curr.created_at).getTime() || 0;
+
+    // Collapse "deleted expense" followed within 90s by "added expense" into one "re-split expenses"
+    if (cleaned.length > 0) {
+      const prev = cleaned[cleaned.length - 1];
+      const prevTime = new Date(prev.created_at).getTime() || 0;
+      const withinWindow = Math.abs(currTime - prevTime) < 90000;
+
+      if (
+        withinWindow &&
+        prev.action === 'deleted expense' &&
+        curr.action === 'added expense'
+      ) {
+        cleaned[cleaned.length - 1] = {
+          id: curr.id,
+          picnic_id: curr.picnic_id || prev.picnic_id,
+          actor_id: curr.actor_id || prev.actor_id,
+          actor_name: curr.actor_name !== 'Member' ? curr.actor_name : prev.actor_name,
+          action: 're-split expenses',
+          details: 'Re-split ' + curr.details,
+          created_at: curr.created_at,
+        };
+        continue;
+      }
+
+      // Skip duplicate identical log within 60s
+      if (
+        Math.abs(currTime - prevTime) < 60000 &&
+        prev.actor_name === curr.actor_name &&
+        prev.action === curr.action &&
+        prev.details === curr.details
+      ) {
+        continue;
+      }
+
+      // Skip repeated same expense re-split or duplicate add within 5 minutes
+      if (
+        Math.abs(currTime - prevTime) < 300000 &&
+        prev.details === curr.details &&
+        (prev.action === 're-split expenses' && curr.action === 're-split expenses' ||
+         prev.action === 'added expense' && curr.action === 'added expense')
+      ) {
+        continue;
+      }
+    }
+
+    cleaned.push(curr);
+  }
+
+  // Rewrite sheet cleanly in one bulk call
+  const lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    sheet.getRange(2, 1, lastRow - 1, headers.length).clearContent();
+  }
+  if (cleaned.length > 0) {
+    const matrix = cleaned.map((rowObj) =>
+      headers.map((h) => (rowObj[h] !== undefined && rowObj[h] !== null ? rowObj[h] : ''))
+    );
+    sheet.getRange(2, 1, matrix.length, headers.length).setValues(matrix);
+  }
+
+  return { before: rows.length, after: cleaned.length };
+}
+
 // -------------------- HTTP ENTRYPOINTS --------------------
 
 function doGet(e) {
@@ -132,19 +308,28 @@ function doGet(e) {
   }
 }
 
+// Per-request caches to avoid repeated Drive lookups inside one execution
+var _reqRootFolder = null;
+var _reqSpreadsheet = null;
+var _reqSheets = {};
+
 function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(20000);
+    _reqRootFolder = null;
+    _reqSpreadsheet = null;
+    _reqSheets = {};
     const body = JSON.parse((e.postData && e.postData.contents) || '{}');
     checkAuth_(body.apiKey);
     const action = body.action;
+    const actorId = body.actorId || '';
 
     switch (action) {
       case 'setup':
         return jsonOut_({ ok: true, data: setup() });
 
-      case 'insert':
+      case 'insert': {
         assertTable_(body.table);
         const inserted = insertRow_(body.table, body.row || {});
         if (body.table === 'Reminders') {
@@ -153,61 +338,144 @@ function doPost(e) {
           try { dispatchChatPush_(body.table, inserted); } catch (_) {}
         }
         try {
-          if (body.table !== 'Activity_Log' && body.table !== 'Live_Locations' && body.table !== 'Messages' && body.table !== 'Group_Messages') {
-            logActivity_(inserted.created_by || inserted.user_id || '', 'added', body.table, inserted.title || inserted.name || inserted.text || inserted.id, inserted.picnic_id || '');
+          const skip = ['Activity_Log', 'Live_Locations', 'Messages', 'Group_Messages', 'Expense_Payers', 'Expense_Splits'];
+          if (skip.indexOf(body.table) === -1) {
+            const msg = describeInsert_(body.table, inserted);
+            const resolvedActor = actorId || inserted.created_by || inserted.user_id || inserted.uploaded_by || inserted.id || '';
+            logActivity_(resolvedActor, msg.action, msg.details, inserted.picnic_id || '');
           }
         } catch (_) {}
         return jsonOut_({ ok: true, data: inserted });
+      }
 
-      case 'upsert':
+      case 'upsert': {
         assertTable_(body.table);
         const upserted = upsertRow_(body.table, body.row || {}, body.matchKeys || ['id']);
         try {
           if (body.table !== 'Live_Locations' && body.table !== 'Settings' && body.table !== 'Activity_Log') {
-            logActivity_(upserted.user_id || upserted.created_by || '', 'updated', body.table, upserted.status ? ('RSVP: ' + upserted.status) : (upserted.id || ''), upserted.picnic_id || '');
+            if (body.table === 'RSVPs') {
+              const statusLabel = String(upserted.status || 'updated').replace('_', ' ');
+              const headText = upserted.adults_count !== undefined
+                ? ' (' + (upserted.adults_count || 0) + ' Adults, ' + (upserted.kids_count || 0) + ' Kids)'
+                : '';
+              const targetName = getUserName_(upserted.user_id);
+              const detailText = targetName ? (targetName + ': ' + statusLabel + headText) : (statusLabel + headText);
+              logActivity_(actorId || upserted.user_id || '', "updated RSVP", detailText, upserted.picnic_id || '');
+            } else {
+              logActivity_(actorId || upserted.user_id || upserted.created_by || '', 'updated', String(upserted.name || upserted.title || upserted.id || ''), upserted.picnic_id || '');
+            }
           }
         } catch (_) {}
         return jsonOut_({ ok: true, data: upserted });
+      }
 
-      case 'update':
+      case 'update': {
         assertTable_(body.table);
-        const updated = updateRow_(body.table, body.id, body.patch || {});
+        const patchObj = body.patch || {};
+        const patchKeys = Object.keys(patchObj);
+        const isOnlyPushToken = patchKeys.length === 1 && patchKeys[0] === 'push_token';
+        const updated = updateRow_(body.table, body.id, patchObj);
         try {
-          if (body.table !== 'Live_Locations' && body.table !== 'Activity_Log') {
-            logActivity_(body.actorId || updated.created_by || updated.user_id || '', 'edited', body.table, updated.title || updated.name || updated.id, updated.picnic_id || '');
+          if (body.table !== 'Live_Locations' && body.table !== 'Activity_Log' && !isOnlyPushToken) {
+            const msg = describeUpdate_(body.table, updated, patchObj);
+            logActivity_(actorId || updated.created_by || updated.user_id || '', msg.action, msg.details, updated.picnic_id || '');
           }
         } catch (_) {}
         return jsonOut_({ ok: true, data: updated });
+      }
 
-      case 'delete':
+      case 'delete': {
         assertTable_(body.table);
+        let label = '';
+        let picnicId = '';
+        try {
+          const rows = readTable_(body.table);
+          const found = rows.find((r) => String(r.id) === String(body.id));
+          if (found) {
+            label = String(found.title || found.name || found.question || found.text || '');
+            picnicId = String(found.picnic_id || '');
+          }
+        } catch (_) {}
         const deleted = deleteRow_(body.table, body.id);
         try {
           if (body.table !== 'Activity_Log') {
-            logActivity_(body.actorId || '', 'deleted', body.table, String(body.id || ''), '');
+            const msg = describeDelete_(body.table, label || String(body.id || 'item'));
+            logActivity_(actorId, msg.action, msg.details, picnicId);
           }
         } catch (_) {}
         return jsonOut_({ ok: true, data: deleted });
+      }
 
-      case 'createPicnic':
+      case 'createPicnic': {
         const createdPicnic = createPicnicWithFolder_(body.picnic || {});
-        try { logActivity_(createdPicnic.created_by || '', 'created event', 'Picnics', createdPicnic.title || '', createdPicnic.id || ''); } catch (_) {}
+        try {
+          logActivity_(actorId || createdPicnic.created_by || '', 'created event', String(createdPicnic.title || 'New Event'), createdPicnic.id || '');
+        } catch (_) {}
         return jsonOut_({ ok: true, data: createdPicnic });
+      }
 
-      case 'addExpense':
+      case 'addExpense': {
         const addedExp = addExpenseBundle_(body.expense, body.payers || [], body.splits || []);
-        try { logActivity_((body.expense && body.expense.created_by) || '', 'added expense', 'Expenses', ((body.expense && body.expense.title) || '') + ' (₹' + ((body.expense && body.expense.total_amount) || 0) + ')', (body.expense && body.expense.picnic_id) || ''); } catch (_) {}
+        try {
+          const title = (body.expense && body.expense.title) || 'Expense';
+          const amt = (body.expense && body.expense.total_amount) || 0;
+          logActivity_(actorId || (body.expense && body.expense.created_by) || '', 'added expense', title + ' (₹' + amt + ')', (body.expense && body.expense.picnic_id) || '');
+        } catch (_) {}
         return jsonOut_({ ok: true, data: addedExp });
+      }
 
-      case 'deleteExpense':
+      case 'updateExpense': {
+        const updatedExp = updateExpenseBundle_(body.expense, body.payers || [], body.splits || []);
+        try {
+          const title = (body.expense && body.expense.title) || 'Expense';
+          const amt = (body.expense && body.expense.total_amount) || 0;
+          logActivity_(actorId || (body.expense && body.expense.created_by) || '', 'updated expense', title + ' (₹' + amt + ')', (body.expense && body.expense.picnic_id) || '');
+        } catch (_) {}
+        return jsonOut_({ ok: true, data: updatedExp });
+      }
+
+      case 'updateSplits': {
+        const splitRes = updateSplitsBundle_(body.items || []);
+        try {
+          const items = body.items || [];
+          const count = items.length;
+          const firstTitle = (items[0] && items[0].title) || '';
+          const detail = count === 1 && firstTitle
+            ? ('Re-split "' + firstTitle + '"')
+            : ('Re-split ' + count + ' expense' + (count === 1 ? '' : 's') + ' across all members');
+          logActivity_(actorId, 're-split expenses', detail, (items[0] && items[0].picnic_id) || '');
+        } catch (_) {}
+        return jsonOut_({ ok: true, data: splitRes });
+      }
+
+      case 'deleteExpense': {
+        let expTitle = '';
+        let expAmt = '';
+        let expPicnicId = '';
+        try {
+          const exps = readTable_('Expenses');
+          const found = exps.find((x) => String(x.id) === String(body.expenseId));
+          if (found) {
+            expTitle = String(found.title || '');
+            expAmt = found.total_amount !== undefined ? ' (₹' + found.total_amount + ')' : '';
+            expPicnicId = String(found.picnic_id || '');
+          }
+        } catch (_) {}
         const delExp = deleteExpenseBundle_(body.expenseId);
-        try { logActivity_(body.actorId || '', 'deleted expense', 'Expenses', String(body.expenseId || ''), ''); } catch (_) {}
+        try {
+          logActivity_(actorId, 'deleted expense', (expTitle || 'Expense') + expAmt, expPicnicId);
+        } catch (_) {}
         return jsonOut_({ ok: true, data: delExp });
+      }
 
-      case 'uploadPhoto':
+      case 'uploadPhoto': {
         const uploadedPh = uploadPhotoToDrive_(body);
-        try { logActivity_(body.uploaded_by || '', 'uploaded photo', 'Photos', body.type || 'gallery', body.picnic_id || ''); } catch (_) {}
+        try {
+          const typeLabel = body.type === 'cover' ? 'cover photo' : body.type === 'spot' ? 'spot photo' : 'gallery photo';
+          logActivity_(actorId || body.uploaded_by || '', 'uploaded photo', typeLabel + (body.caption ? (' — ' + body.caption) : ''), body.picnic_id || '');
+        } catch (_) {}
         return jsonOut_({ ok: true, data: uploadedPh });
+      }
 
       case 'saveSettings':
         return jsonOut_({ ok: true, data: saveSettings_(body.settings || {}) });
@@ -249,30 +517,81 @@ function addExpenseBundle_(expense, payers, splits) {
   const picnicId = expense.picnic_id;
   const savedExpense = insertRow_('Expenses', Object.assign({}, expense, {
     id: expenseId,
-    created_at: new Date().toISOString(),
+    created_at: expense.created_at || new Date().toISOString(),
   }));
 
-  const savedPayers = payers.map((p) =>
-    insertRow_('Expense_Payers', {
-      id: p.id || Utilities.getUuid(),
-      expense_id: expenseId,
-      picnic_id: picnicId,
-      user_id: p.user_id,
-      amount_paid: Number(p.amount_paid || 0),
-    })
-  );
+  const payerRows = (payers || []).map((p) => ({
+    id: p.id || Utilities.getUuid(),
+    expense_id: expenseId,
+    picnic_id: picnicId,
+    user_id: p.user_id,
+    amount_paid: Number(p.amount_paid || 0),
+  }));
+  const savedPayers = insertRows_('Expense_Payers', payerRows);
 
-  const savedSplits = splits.map((s) =>
-    insertRow_('Expense_Splits', {
-      id: s.id || Utilities.getUuid(),
-      expense_id: expenseId,
-      picnic_id: picnicId,
-      user_id: s.user_id,
-      share_amount: Number(s.share_amount || 0),
-    })
-  );
+  const splitRows = (splits || []).map((s) => ({
+    id: s.id || Utilities.getUuid(),
+    expense_id: expenseId,
+    picnic_id: picnicId,
+    user_id: s.user_id,
+    share_amount: Number(s.share_amount || 0),
+  }));
+  const savedSplits = insertRows_('Expense_Splits', splitRows);
 
   return { expense: savedExpense, payers: savedPayers, splits: savedSplits };
+}
+
+function updateExpenseBundle_(expense, payers, splits) {
+  const expenseId = expense.id;
+  if (!expenseId) throw new Error('Missing expense.id');
+  const picnicId = expense.picnic_id;
+  const savedExpense = upsertRow_('Expenses', Object.assign({}, expense, {
+    id: expenseId,
+    created_at: expense.created_at || new Date().toISOString(),
+  }), ['id']);
+
+  deleteWhere_('Expense_Payers', 'expense_id', expenseId);
+  deleteWhere_('Expense_Splits', 'expense_id', expenseId);
+
+  const payerRows = (payers || []).map((p) => ({
+    id: p.id || Utilities.getUuid(),
+    expense_id: expenseId,
+    picnic_id: picnicId,
+    user_id: p.user_id,
+    amount_paid: Number(p.amount_paid || 0),
+  }));
+  const savedPayers = insertRows_('Expense_Payers', payerRows);
+
+  const splitRows = (splits || []).map((s) => ({
+    id: s.id || Utilities.getUuid(),
+    expense_id: expenseId,
+    picnic_id: picnicId,
+    user_id: s.user_id,
+    share_amount: Number(s.share_amount || 0),
+  }));
+  const savedSplits = insertRows_('Expense_Splits', splitRows);
+
+  return { expense: savedExpense, payers: savedPayers, splits: savedSplits };
+}
+
+function updateSplitsBundle_(items) {
+  const allNewSplits = [];
+  (items || []).forEach((item) => {
+    const expId = item.expense_id;
+    if (!expId) return;
+    deleteWhere_('Expense_Splits', 'expense_id', expId);
+    (item.splits || []).forEach((s) => {
+      allNewSplits.push({
+        id: s.id || Utilities.getUuid(),
+        expense_id: expId,
+        picnic_id: item.picnic_id || '',
+        user_id: s.user_id,
+        share_amount: Number(s.share_amount || 0),
+      });
+    });
+  });
+  const saved = insertRows_('Expense_Splits', allNewSplits);
+  return { updatedExpenses: (items || []).length, splitsCount: saved.length };
 }
 
 function deleteExpenseBundle_(expenseId) {
@@ -363,9 +682,27 @@ function readAllTables_(picnicId) {
   return result;
 }
 
+function getCachedRootFolder_() {
+  if (_reqRootFolder) return _reqRootFolder;
+  _reqRootFolder = getOrCreateRootFolder_();
+  return _reqRootFolder;
+}
+
+function getCachedSpreadsheet_() {
+  if (_reqSpreadsheet) return _reqSpreadsheet;
+  _reqSpreadsheet = getOrCreateSpreadsheet_(getCachedRootFolder_());
+  return _reqSpreadsheet;
+}
+
+function getCachedSheet_(tableName) {
+  if (_reqSheets[tableName]) return _reqSheets[tableName];
+  const sheet = getOrCreateSheet_(getCachedSpreadsheet_(), tableName, TABLES[tableName]);
+  _reqSheets[tableName] = sheet;
+  return sheet;
+}
+
 function readTable_(tableName) {
-  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
-  const sheet = getOrCreateSheet_(ss, tableName, TABLES[tableName]);
+  const sheet = getCachedSheet_(tableName);
   const values = sheet.getDataRange().getValues();
   if (values.length <= 1) return [];
   const headers = values[0];
@@ -380,8 +717,7 @@ function readTable_(tableName) {
 
 function insertRow_(tableName, obj) {
   const headers = TABLES[tableName];
-  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
-  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const sheet = getCachedSheet_(tableName);
   const rowObj = Object.assign({}, obj);
   if (!rowObj.id) rowObj.id = Utilities.getUuid();
   const rowValues = headers.map((h) => (rowObj[h] !== undefined && rowObj[h] !== null ? rowObj[h] : ''));
@@ -389,10 +725,26 @@ function insertRow_(tableName, obj) {
   return rowObj;
 }
 
+function insertRows_(tableName, rows) {
+  if (!rows || rows.length === 0) return [];
+  const headers = TABLES[tableName];
+  const sheet = getCachedSheet_(tableName);
+  const out = rows.map((obj) => {
+    const rowObj = Object.assign({}, obj);
+    if (!rowObj.id) rowObj.id = Utilities.getUuid();
+    return rowObj;
+  });
+  const matrix = out.map((rowObj) =>
+    headers.map((h) => (rowObj[h] !== undefined && rowObj[h] !== null ? rowObj[h] : ''))
+  );
+  const startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, matrix.length, headers.length).setValues(matrix);
+  return out;
+}
+
 function upsertRow_(tableName, obj, matchKeys) {
   const headers = TABLES[tableName];
-  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
-  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const sheet = getCachedSheet_(tableName);
   const values = sheet.getDataRange().getValues();
 
   for (let r = 1; r < values.length; r++) {
@@ -411,8 +763,7 @@ function upsertRow_(tableName, obj, matchKeys) {
 
 function updateRow_(tableName, id, patch) {
   const headers = TABLES[tableName];
-  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
-  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const sheet = getCachedSheet_(tableName);
   const values = sheet.getDataRange().getValues();
   const idIdx = headers.indexOf('id');
 
@@ -435,8 +786,7 @@ function deleteRow_(tableName, id) {
 
 function deleteWhere_(tableName, column, value) {
   const headers = TABLES[tableName];
-  const ss = getOrCreateSpreadsheet_(getOrCreateRootFolder_());
-  const sheet = getOrCreateSheet_(ss, tableName, headers);
+  const sheet = getCachedSheet_(tableName);
   const values = sheet.getDataRange().getValues();
   const idx = headers.indexOf(column);
   let deleted = 0;
@@ -493,20 +843,104 @@ function getOrCreateSpreadsheet_(rootFolder) {
   return ss;
 }
 
-function logActivity_(actorId, action, table, details, picnicId) {
-  let actorName = 'Member';
-  if (actorId) {
+function getUserName_(userId) {
+  if (!userId) return '';
+  try {
     const users = readTable_('Users');
-    const u = users.find((x) => String(x.id) === String(actorId));
-    if (u && u.name) actorName = String(u.name);
+    const u = users.find((x) => String(x.id) === String(userId));
+    return u && u.name ? String(u.name) : '';
+  } catch (_) {
+    return '';
   }
+}
+
+function describeInsert_(table, row) {
+  switch (table) {
+    case 'Users':
+      return { action: 'added member', details: String(row.name || 'New member') + (row.family_name ? ' (' + row.family_name + ')' : '') };
+    case 'Settlements': {
+      const fromName = getUserName_(row.from_user_id) || 'Someone';
+      const toName = getUserName_(row.to_user_id) || 'Someone';
+      return { action: 'recorded payment', details: fromName + ' paid ' + toName + ' ₹' + (row.amount || 0) };
+    }
+    case 'Polls':
+      return { action: 'created poll', details: String(row.question || 'New poll') };
+    case 'Activities':
+      return { action: 'added plan', details: String(row.title || 'Activity') };
+    case 'Reminders':
+      return { action: 'sent alert', details: String(row.title || row.message || 'Group alert') };
+    case 'Sub_Groups':
+      return { action: 'created group', details: String(row.name || 'New group') };
+    default:
+      return { action: 'added', details: String(row.title || row.name || table) };
+  }
+}
+
+function describeUpdate_(table, row, patch) {
+  switch (table) {
+    case 'Users':
+      if (patch && Object.keys(patch).length === 1 && patch.pin !== undefined) {
+        return { action: 'set PIN', details: String(row.name || 'Member') + "'s account" };
+      }
+      return { action: 'updated member', details: String(row.name || 'Member') };
+    case 'Picnics':
+      return { action: 'updated event', details: String(row.title || 'Event') };
+    case 'Settlements': {
+      const fromName = getUserName_(row.from_user_id) || 'Someone';
+      const toName = getUserName_(row.to_user_id) || 'Someone';
+      return { action: 'confirmed payment', details: fromName + ' → ' + toName + ' ₹' + (row.amount || 0) };
+    }
+    case 'Polls':
+      return { action: 'voted in poll', details: String(row.question || 'Poll') };
+    case 'Activities':
+      return { action: row.status === 'done' ? 'completed plan' : 'updated plan', details: String(row.title || 'Activity') };
+    case 'Sub_Groups':
+      return { action: 'updated group', details: String(row.name || 'Group') };
+    case 'Messages':
+      return { action: row.is_pinned ? 'pinned message' : 'unpinned message', details: String(row.text || '').slice(0, 60) };
+    default:
+      return { action: 'updated', details: String(row.title || row.name || table) };
+  }
+}
+
+function describeDelete_(table, label) {
+  switch (table) {
+    case 'Users': return { action: 'removed member', details: label };
+    case 'Picnics': return { action: 'deleted event', details: label };
+    case 'Activities': return { action: 'removed plan', details: label };
+    case 'Reminders': return { action: 'removed alert', details: label };
+    case 'Sub_Groups': return { action: 'deleted group', details: label };
+    default: return { action: 'deleted', details: label };
+  }
+}
+
+function logActivity_(actorId, action, details, picnicId) {
+  const actorName = getUserName_(actorId) || 'Member';
+  const finalDetails = String(details || '');
+
+  // Skip exact duplicate log within 60 seconds
+  try {
+    const existing = readTable_('Activity_Log');
+    const last = existing.length > 0 ? existing[existing.length - 1] : null;
+    if (
+      last &&
+      String(last.actor_name) === actorName &&
+      String(last.action) === String(action || '') &&
+      String(last.details) === finalDetails &&
+      last.created_at &&
+      (Date.now() - new Date(last.created_at).getTime()) < 60000
+    ) {
+      return;
+    }
+  } catch (_) {}
+
   insertRow_('Activity_Log', {
     id: Utilities.getUuid(),
     picnic_id: picnicId || '',
     actor_id: actorId || '',
     actor_name: actorName,
     action: String(action || ''),
-    details: String(table ? (table + ': ' + (details || '')) : (details || '')),
+    details: finalDetails,
     created_at: new Date().toISOString(),
   });
 }
@@ -546,7 +980,7 @@ function dispatchChatPush_(table, msg) {
     priority: 'high',
     channelId: 'alerts',
     title: title,
-    body: String(msg.text || 'Sent a message'),
+    body: String(msg.text || (msg.image_url ? '📷 Sent a photo' : 'Sent a message')),
     data: {
       picnic_id: msg.picnic_id || '',
       group_id: msg.group_id || '',

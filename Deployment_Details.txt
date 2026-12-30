@@ -37,3 +37,47 @@ To let other people and groups to use this project as a library, share this proj
 
 
 
+Deployment successfully updated.
+Version 4 on Dec 28, 2026, 5:18 PM
+Deployment ID
+AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7
+Web app
+URL
+https://script.google.com/macros/s/AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7/exec
+Library
+URL
+https://script.google.com/macros/library/d/1Ek76b4e6eelgmAMVeWtSMtihIuO4HrfP-gdDqVVGP56UHCsfeGNBzrMy/4
+To let other people and groups to use this project as a library, share this project with them.
+
+
+
+
+
+Deployment successfully updated.
+Version 5 on Dec 30, 2026, 8:29 AM
+Deployment ID
+AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7
+Web app
+URL
+https://script.google.com/macros/s/AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7/exec
+Library
+URL
+https://script.google.com/macros/library/d/1Ek76b4e6eelgmAMVeWtSMtihIuO4HrfP-gdDqVVGP56UHCsfeGNBzrMy/5
+To let other people and groups to use this project as a library, share this project with them.
+
+
+
+
+Deployment successfully updated.
+Version 6 on Dec 30, 2026, 9:02 AM
+Deployment ID
+AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7
+Web app
+URL
+https://script.google.com/macros/s/AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7/exec
+Library
+URL
+https://script.google.com/macros/library/d/1Ek76b4e6eelgmAMVeWtSMtihIuO4HrfP-gdDqVVGP56UHCsfeGNBzrMy/6
+To let other people and groups to use this project as a library, share this project with them.
+
+

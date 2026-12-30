@@ -1,33 +1,66 @@
 import { Ionicons } from '@expo/vector-icons';
+import { Image } from 'expo-image';
 import { useLocalSearchParams } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
+  Modal,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useColorScheme,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ChatBubble } from '@/components/ChatBubble';
+import { EmojiStickerPicker } from '@/components/EmojiStickerPicker';
 import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
+import {
+  formatChatDayLabel,
+  getChatDateKey,
+  getChatTheme,
+} from '@/lib/chatUtils';
+import { pickAndCompressImage } from '@/lib/imageUtils';
+import type { Message } from '@/types/models';
 
 export default function ChatScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const scheme = useColorScheme();
+  const isDark = scheme === 'dark';
   const c = usePalette();
+  const theme = getChatTheme(isDark);
   const insets = useSafeAreaInsets();
-  const { db, currentUser, sendMessage, togglePinMessage, createPoll, votePoll, isConnected, refreshFromDrive } =
+  const { db, currentUser, sendMessage, uploadPhoto, togglePinMessage, createPoll, votePoll, isConnected, refreshFromDrive } =
     useApp();
 
+  const scrollRef = useRef<any>(null);
   const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [uploadingImg, setUploadingImg] = useState(false);
+  const [showEmojiTray, setShowEmojiTray] = useState(false);
+  const [viewerUrl, setViewerUrl] = useState<string | null>(null);
+  const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [showPollForm, setShowPollForm] = useState(false);
   const [pollQ, setPollQ] = useState('');
   const [pollOpts, setPollOpts] = useState('Option 1, Option 2');
+  const [showScrollDown, setShowScrollDown] = useState(false);
+
+  const messages = [...db.Messages]
+    .filter((m) => m.picnic_id === id)
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+  const pinned = messages.filter((m) => m.is_pinned);
+  const polls = db.Polls.filter((p) => p.picnic_id === id);
+
+  const prevCountRef = useRef(0);
 
   useEffect(() => {
     if (!isConnected) return;
@@ -37,17 +70,93 @@ export default function ChatScreen() {
     return () => clearInterval(timer);
   }, [isConnected, refreshFromDrive]);
 
-  const messages = db.Messages.filter((m) => m.picnic_id === id);
-  const pinned = messages.filter((m) => m.is_pinned);
-  const polls = db.Polls.filter((p) => p.picnic_id === id);
+  useEffect(() => {
+    if (messages.length > prevCountRef.current) {
+      const animated = prevCountRef.current > 0;
+      setTimeout(() => {
+        scrollRef.current?.scrollToEnd({ animated });
+      }, 60);
+    }
+    prevCountRef.current = messages.length;
+  }, [messages.length]);
 
   const userName = (uid: string) => db.Users.find((u) => u.id === uid)?.name ?? 'Friend';
 
+  const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+    const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+    setShowScrollDown(distanceFromBottom > 180);
+  };
+
   const handleSend = async () => {
-    if (!text.trim()) return;
+    if (!text.trim() || sending) return;
     const content = text.trim();
+    const replyId = replyTo?.id || '';
     setText('');
-    await sendMessage(id, content);
+    setReplyTo(null);
+    setShowEmojiTray(false);
+    setSending(true);
+    try {
+      await sendMessage(id, content, false, replyId);
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 50);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSendSticker = async (sticker: string) => {
+    if (sending) return;
+    setShowEmojiTray(false);
+    setSending(true);
+    try {
+      await sendMessage(id, sticker, false, replyTo?.id || '');
+      setReplyTo(null);
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 50);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSendPhoto = async () => {
+    if (uploadingImg) return;
+    try {
+      const img = await pickAndCompressImage({ maxWidth: 1080, quality: 0.68, prefix: 'chat' });
+      if (!img) return;
+      setUploadingImg(true);
+      const caption = text.trim();
+      setText('');
+      const saved = await uploadPhoto({
+        picnic_id: id,
+        type: 'gallery',
+        base64: img.base64,
+        localUri: img.uri,
+        fileName: img.fileName,
+        mimeType: img.mimeType,
+        caption,
+      });
+      await sendMessage(id, caption, false, replyTo?.id || '', saved.thumb_url || saved.url || img.uri);
+      setReplyTo(null);
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+    } catch (err) {
+      Alert.alert('Photo Error', err instanceof Error ? err.message : 'Could not send photo.');
+    } finally {
+      setUploadingImg(false);
+    }
+  };
+
+  const handleMessageLongPress = (m: Message) => {
+    Alert.alert(
+      userName(m.sender_id),
+      m.text.length > 80 ? `${m.text.slice(0, 80)}…` : m.text,
+      [
+        { text: 'Reply', onPress: () => setReplyTo(m) },
+        {
+          text: m.is_pinned ? 'Unpin' : 'Pin message',
+          onPress: () => togglePinMessage(m.id),
+        },
+        { text: 'Cancel', style: 'cancel' },
+      ]
+    );
   };
 
   const handleCreatePoll = async () => {
@@ -67,34 +176,46 @@ export default function ChatScreen() {
 
   return (
     <KeyboardAvoidingView
-      style={{ flex: 1, backgroundColor: c.bg }}
+      style={{ flex: 1, backgroundColor: theme.wallpaper }}
       behavior="padding"
       keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 80}
     >
+      {/* Compact Pinned + Poll Top Bar */}
+      {pinned.length > 0 ? (
+        <View style={[styles.pinBox, { backgroundColor: isDark ? '#182229' : '#FFFBEB', borderBottomColor: c.border }]}>
+          <Ionicons name="pin" size={14} color={c.amber} />
+          <Text numberOfLines={1} style={{ color: c.text, fontSize: 12.5, flex: 1 }}>
+            <Text style={{ fontWeight: '700', color: c.amber }}>Pinned: </Text>
+            {pinned[pinned.length - 1].text}
+          </Text>
+        </View>
+      ) : null}
+
       <ScrollView
+        ref={scrollRef}
+        onScroll={handleScroll}
+        scrollEventThrottle={64}
         contentContainerStyle={styles.container}
         keyboardShouldPersistTaps="handled"
+        onContentSizeChange={() => {
+          if (prevCountRef.current === messages.length && !showScrollDown) {
+            scrollRef.current?.scrollToEnd({ animated: false });
+          }
+        }}
       >
-        {/* Pinned Banner */}
-        {pinned.length > 0 && (
-          <View style={[styles.pinBox, { backgroundColor: c.amberSoft, borderColor: c.amber }]}>
-            <Text style={{ color: c.amber, fontWeight: '700', fontSize: 11 }}>📌 PINNED</Text>
-            <Text style={{ color: c.text, fontSize: 13 }}>{pinned[pinned.length - 1].text}</Text>
-          </View>
-        )}
-
         {/* Quick Poll Toggle */}
         <Pressable
           onPress={() => setShowPollForm((v) => !v)}
-          style={[styles.pollToggle, { backgroundColor: c.card, borderColor: c.border }]}
+          style={[styles.pollToggle, { backgroundColor: theme.inBubble, borderColor: c.border }]}
         >
-          <Text style={{ color: c.primary, fontWeight: '700', fontSize: 13 }}>
-            {showPollForm ? 'Close Poll Form' : '📊 + Create Quick Poll (Date / Spot / Menu)'}
+          <Ionicons name="stats-chart-outline" size={14} color={theme.accent} />
+          <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12.5 }}>
+            {showPollForm ? 'Close Poll Form' : 'Create Quick Poll (Date / Spot / Menu)'}
           </Text>
         </Pressable>
 
         {showPollForm && (
-          <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
+          <View style={[styles.card, { backgroundColor: theme.inBubble, borderColor: c.border }]}>
             <TextInput
               placeholder="Poll question..."
               placeholderTextColor={c.textMuted}
@@ -109,7 +230,7 @@ export default function ChatScreen() {
               onChangeText={setPollOpts}
               style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.bg }]}
             />
-            <Pressable onPress={handleCreatePoll} style={[styles.btn, { backgroundColor: c.primary }]}>
+            <Pressable onPress={handleCreatePoll} style={[styles.btn, { backgroundColor: theme.sendBg }]}>
               <Text style={{ color: '#fff', fontWeight: '700' }}>Post Poll</Text>
             </Pressable>
           </View>
@@ -122,12 +243,13 @@ export default function ChatScreen() {
           const totalVotes = Object.keys(votes).length;
           const myVote = currentUser ? votes[currentUser.id] : undefined;
           return (
-            <View key={pl.id} style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
+            <View key={pl.id} style={[styles.card, { backgroundColor: theme.inBubble, borderColor: c.border }]}>
               <Text style={{ color: c.text, fontWeight: '800', fontSize: 14 }}>
                 📊 {pl.question}
               </Text>
               {opts.map((opt, idx) => {
                 const count = Object.values(votes).filter((v) => v === idx).length;
+                const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
                 const active = myVote === idx;
                 return (
                   <Pressable
@@ -136,102 +258,358 @@ export default function ChatScreen() {
                     style={[
                       styles.pollOpt,
                       {
-                        backgroundColor: active ? c.primarySoft : c.cardMuted,
-                        borderColor: active ? c.primary : c.border,
+                        backgroundColor: active ? (isDark ? '#0B3A32' : '#E7F8F3') : c.cardMuted,
+                        borderColor: active ? theme.accent : c.border,
                       },
                     ]}
                   >
-                    <Text style={{ color: active ? c.primary : c.text, fontWeight: '600', flex: 1 }}>
-                      {opt}
-                    </Text>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={{ color: active ? theme.accent : c.text, fontWeight: '600' }}>
+                        {active ? '✓ ' : ''}{opt}
+                      </Text>
+                      <View style={[styles.barTrack, { backgroundColor: c.border }]}>
+                        <View
+                          style={[
+                            styles.barFill,
+                            { width: `${pct}%`, backgroundColor: active ? theme.accent : c.textMuted },
+                          ]}
+                        />
+                      </View>
+                    </View>
                     <Text style={{ color: c.textSecondary, fontWeight: '700', fontSize: 12 }}>
-                      {count} vote{count !== 1 ? 's' : ''}
+                      {count}
                     </Text>
                   </Pressable>
                 );
               })}
-              <Text style={{ color: c.textMuted, fontSize: 11 }}>{totalVotes} total votes</Text>
+              <Text style={{ color: c.textMuted, fontSize: 11 }}>{totalVotes} total vote{totalVotes === 1 ? '' : 's'}</Text>
             </View>
           );
         })}
 
-        {/* Messages */}
-        {messages.map((m) => {
-          const mine = m.sender_id === currentUser?.id;
-          return (
-            <Pressable
-              key={m.id}
-              onLongPress={() => togglePinMessage(m.id)}
-              style={[
-                styles.msgBubble,
-                mine
-                  ? { alignSelf: 'flex-end', backgroundColor: c.primary }
-                  : { alignSelf: 'flex-start', backgroundColor: c.card, borderColor: c.border, borderWidth: 1 },
-              ]}
-            >
-              {!mine && (
-                <Text style={{ color: c.primary, fontWeight: '700', fontSize: 11, marginBottom: 2 }}>
-                  {userName(m.sender_id)}
-                </Text>
-              )}
-              <Text style={{ color: mine ? '#fff' : c.text, fontSize: 14 }}>{m.text}</Text>
-              <Text style={{ color: mine ? '#FFEDD5' : c.textMuted, fontSize: 10, marginTop: 3 }}>
-                {m.is_pinned ? '📌 ' : ''}Long-press to pin
-              </Text>
-            </Pressable>
-          );
-        })}
+        {/* Messages with Day Dividers & Grouping */}
+        {messages.length === 0 ? (
+          <View style={[styles.dayPill, { backgroundColor: theme.dayPillBg, marginTop: 24 }]}>
+            <Text style={{ color: theme.dayPillText, fontSize: 12 }}>
+              No messages yet — say hi to the group!
+            </Text>
+          </View>
+        ) : (
+          messages.map((m, idx) => {
+            const prev = idx > 0 ? messages[idx - 1] : null;
+            const dayKey = getChatDateKey(m.created_at);
+            const prevDayKey = prev ? getChatDateKey(prev.created_at) : '';
+            const showDayPill = dayKey !== prevDayKey;
+            const isFirstInGroup = showDayPill || !prev || prev.sender_id !== m.sender_id;
+            const mine = m.sender_id === currentUser?.id;
+            const repliedMsg = m.reply_to_id
+              ? messages.find((x) => x.id === m.reply_to_id)
+              : null;
+
+            return (
+              <React.Fragment key={m.id}>
+                {showDayPill && formatChatDayLabel(m.created_at) ? (
+                  <View style={[styles.dayPill, { backgroundColor: theme.dayPillBg }]}>
+                    <Text style={[styles.dayPillText, { color: theme.dayPillText }]}>
+                      {formatChatDayLabel(m.created_at)}
+                    </Text>
+                  </View>
+                ) : null}
+                <ChatBubble
+                  text={m.text}
+                  imageUrl={m.image_url}
+                  senderId={m.sender_id}
+                  senderName={userName(m.sender_id)}
+                  createdAt={m.created_at}
+                  isMine={mine}
+                  showSender={isFirstInGroup}
+                  isFirstInGroup={isFirstInGroup}
+                  isPinned={m.is_pinned}
+                  replyTo={
+                    repliedMsg
+                      ? { senderName: userName(repliedMsg.sender_id), text: repliedMsg.text || '📷 Photo' }
+                      : null
+                  }
+                  theme={theme}
+                  isDark={isDark}
+                  onLongPress={() => handleMessageLongPress(m)}
+                  onImagePress={(url) => setViewerUrl(url)}
+                />
+              </React.Fragment>
+            );
+          })
+        )}
       </ScrollView>
 
-      {/* Input Bar */}
+      {/* Jump to bottom button */}
+      {showScrollDown ? (
+        <Pressable
+          onPress={() => scrollRef.current?.scrollToEnd({ animated: true })}
+          style={[
+            styles.scrollDownBtn,
+            {
+              backgroundColor: theme.inBubble,
+              bottom: Math.max(insets.bottom, Platform.OS === 'android' ? 28 : 10) + (replyTo ? 124 : 76),
+            },
+          ]}
+        >
+          <Ionicons name="chevron-down" size={20} color={c.textSecondary} />
+        </Pressable>
+      ) : null}
+
+      {/* Composer */}
       <View
         style={[
-          styles.composer,
+          styles.composerOuter,
           {
-            backgroundColor: c.card,
-            borderTopColor: c.border,
-            paddingBottom: Math.max(insets.bottom, 10),
+            backgroundColor: theme.composerBg,
+            paddingBottom: Platform.OS === 'android' ? Math.max(insets.bottom, 18) + 14 : Math.max(insets.bottom, 10),
           },
         ]}
       >
-        <TextInput
-          placeholder="Message the group..."
-          placeholderTextColor={c.textMuted}
-          value={text}
-          onChangeText={setText}
-          style={[styles.msgInput, { color: c.text, backgroundColor: c.bg, borderColor: c.border }]}
-        />
-        <Pressable onPress={handleSend} style={[styles.sendBtn, { backgroundColor: c.primary }]}>
-          <Ionicons name="send" size={18} color="#fff" />
-        </Pressable>
+        {replyTo ? (
+          <View style={[styles.replyPreview, { backgroundColor: theme.inputBg, borderLeftColor: theme.accent }]}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 12 }}>
+                Replying to {userName(replyTo.sender_id)}
+              </Text>
+              <Text numberOfLines={1} style={{ color: c.textSecondary, fontSize: 12 }}>
+                {replyTo.text}
+              </Text>
+            </View>
+            <Pressable onPress={() => setReplyTo(null)} hitSlop={8}>
+              <Ionicons name="close" size={18} color={c.textMuted} />
+            </Pressable>
+          </View>
+        ) : null}
+
+        {showEmojiTray ? (
+          <EmojiStickerPicker
+            theme={theme}
+            isDark={isDark}
+            onSelectEmoji={(em) => setText((prev) => prev + em)}
+            onSelectSticker={handleSendSticker}
+            onBackspace={() => setText((prev) => Array.from(prev).slice(0, -1).join(''))}
+          />
+        ) : null}
+
+        <View style={styles.composerRow}>
+          <View style={[styles.inputPill, { backgroundColor: theme.inputBg }]}>
+            <Pressable
+              onPress={() => setShowEmojiTray((v) => !v)}
+              hitSlop={6}
+              style={styles.iconBtn}
+            >
+              <Ionicons
+                name={showEmojiTray ? 'keypad-outline' : 'happy-outline'}
+                size={22}
+                color={showEmojiTray ? theme.accent : c.textMuted}
+              />
+            </Pressable>
+            <TextInput
+              placeholder="Message"
+              placeholderTextColor={c.textMuted}
+              value={text}
+              onChangeText={setText}
+              multiline
+              maxLength={1000}
+              style={[styles.msgInput, { color: c.text }]}
+            />
+            <Pressable
+              disabled={uploadingImg}
+              onPress={handleSendPhoto}
+              hitSlop={6}
+              style={styles.iconBtn}
+            >
+              {uploadingImg ? (
+                <ActivityIndicator size="small" color={theme.accent} />
+              ) : (
+                <Ionicons name="image-outline" size={22} color={c.textMuted} />
+              )}
+            </Pressable>
+          </View>
+          <Pressable
+            disabled={sending || !text.trim()}
+            onPress={handleSend}
+            style={[
+              styles.sendBtn,
+              { backgroundColor: theme.sendBg, opacity: sending || !text.trim() ? 0.55 : 1 },
+            ]}
+          >
+            {sending ? (
+              <ActivityIndicator size="small" color="#fff" />
+            ) : (
+              <Ionicons name="send" size={18} color="#fff" />
+            )}
+          </Pressable>
+        </View>
       </View>
+
+      {/* Full-screen photo viewer */}
+      <Modal
+        visible={Boolean(viewerUrl)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setViewerUrl(null)}
+      >
+        <View style={styles.viewerBackdrop}>
+          <Pressable
+            onPress={() => setViewerUrl(null)}
+            style={styles.viewerClose}
+          >
+            <Ionicons name="close" size={28} color="#FFFFFF" />
+          </Pressable>
+          {viewerUrl ? (
+            <Image
+              source={{ uri: viewerUrl }}
+              style={styles.viewerImage}
+              contentFit="contain"
+            />
+          ) : null}
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { padding: 14, gap: 10, paddingBottom: 20 },
-  pinBox: { padding: 10, borderRadius: 12, borderWidth: 1, gap: 2 },
-  pollToggle: { paddingVertical: 10, borderRadius: 12, borderWidth: 1, alignItems: 'center' },
-  card: { padding: 12, borderRadius: 14, borderWidth: 1, gap: 8 },
+  container: { paddingHorizontal: 10, paddingTop: 10, paddingBottom: 14 },
+  pinBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  pollToggle: {
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 8,
+  },
+  card: { padding: 12, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, gap: 8, marginBottom: 8 },
   input: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, fontSize: 14 },
   btn: { paddingVertical: 10, borderRadius: 10, alignItems: 'center' },
   pollOpt: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 10,
     paddingHorizontal: 12,
     paddingVertical: 9,
     borderRadius: 10,
     borderWidth: 1,
   },
-  msgBubble: { maxWidth: '82%', paddingHorizontal: 13, paddingVertical: 9, borderRadius: 14 },
-  composer: {
+  barTrack: { height: 4, borderRadius: 2, overflow: 'hidden', marginTop: 3 },
+  barFill: { height: 4, borderRadius: 2 },
+  dayPill: {
+    alignSelf: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 8,
+    marginVertical: 8,
+    elevation: 1,
+  },
+  dayPillText: { fontSize: 11.5, fontWeight: '600' },
+  scrollDownBtn: {
+    position: 'absolute',
+    right: 12,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOpacity: 0.16,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4,
+  },
+  composerOuter: {
+    paddingHorizontal: 8,
+    paddingTop: 6,
+    gap: 6,
+  },
+  replyPreview: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    padding: 10,
-    borderTopWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    borderLeftWidth: 3,
+    marginHorizontal: 2,
   },
-  msgInput: { flex: 1, borderWidth: 1, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 9, fontSize: 14 },
-  sendBtn: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
+  composerRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 6,
+  },
+  emojiTray: {
+    borderRadius: 12,
+    paddingVertical: 6,
+    gap: 6,
+  },
+  emojiRow: {
+    paddingHorizontal: 8,
+    gap: 6,
+    alignItems: 'center',
+  },
+  emojiBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
+  stickerChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  inputPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    borderRadius: 22,
+    paddingHorizontal: 8,
+  },
+  iconBtn: {
+    paddingHorizontal: 6,
+    paddingBottom: 10,
+  },
+  msgInput: {
+    flex: 1,
+    paddingHorizontal: 6,
+    paddingTop: 10,
+    paddingBottom: 10,
+    fontSize: 15,
+    maxHeight: 110,
+  },
+  viewerBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.94)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  viewerClose: {
+    position: 'absolute',
+    top: 48,
+    right: 18,
+    zIndex: 10,
+    padding: 8,
+  },
+  viewerImage: {
+    width: '100%',
+    height: '80%',
+  },
+  sendBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 });

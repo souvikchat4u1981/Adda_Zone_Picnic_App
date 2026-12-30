@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { router, useLocalSearchParams } from 'expo-router';
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Pressable,
   ScrollView,
@@ -27,6 +28,18 @@ export default function ExpensesScreen() {
   const insets = useSafeAreaInsets();
   const { db, deleteExpense, addSettlement, confirmSettlement, recalculateAllPicnicSplits, recalculateExpenseSplits } = useApp();
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'balances' | 'expenses' | 'settle'>('balances');
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const runBusy = async (key: string, fn: () => Promise<void>) => {
+    if (busyKey) return;
+    setBusyKey(key);
+    try {
+      await fn();
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const picnic = db.Picnics.find((p) => p.id === id);
   const expenses = db.Expenses.filter((e) => e.picnic_id === id);
@@ -50,16 +63,18 @@ export default function ExpensesScreen() {
   };
 
   const handleMarkPaid = async (fromUserId: string, toUserId: string, amount: number) => {
-    await addSettlement({
-      picnic_id: id,
-      from_user_id: fromUserId,
-      to_user_id: toUserId,
-      amount,
-      method: 'upi',
-      status: 'pending',
-      note: 'Marked via app',
+    await runBusy(`pay_${fromUserId}_${toUserId}`, async () => {
+      await addSettlement({
+        picnic_id: id,
+        from_user_id: fromUserId,
+        to_user_id: toUserId,
+        amount,
+        method: 'upi',
+        status: 'pending',
+        note: 'Marked via app',
+      });
+      Alert.alert('Recorded', 'Marked as paid. Receiver can confirm it below.');
     });
-    Alert.alert('Recorded', 'Marked as paid. Receiver can confirm it below.');
   };
 
   const handleShareSummary = async () => {
@@ -110,13 +125,16 @@ export default function ExpensesScreen() {
       {/* Alert when a new member was added after expenses existed */}
       {hasOutdatedSplit && (
         <Pressable
-          onPress={async () => {
-            await recalculateAllPicnicSplits(id);
-            Alert.alert('Updated!', 'All auto-split expenses now include every current member.');
-          }}
+          disabled={busyKey !== null}
+          onPress={() =>
+            runBusy('resplit_all', async () => {
+              await recalculateAllPicnicSplits(id);
+              Alert.alert('Updated!', 'All auto-split expenses now include every current member.');
+            })
+          }
           style={[
             styles.card,
-            { backgroundColor: c.amberSoft, borderColor: c.amber, flexDirection: 'row', alignItems: 'center' },
+            { backgroundColor: c.amberSoft, borderColor: c.amber, flexDirection: 'row', alignItems: 'center', opacity: busyKey === 'resplit_all' ? 0.7 : 1 },
           ]}
         >
           <View style={{ flex: 1, gap: 2 }}>
@@ -127,11 +145,50 @@ export default function ExpensesScreen() {
               Tap here to re-split all expenses with all {db.Users.length} members.
             </Text>
           </View>
-          <Text style={{ color: c.amber, fontWeight: '800', fontSize: 13 }}>↻ Update</Text>
+          {busyKey === 'resplit_all' ? (
+            <ActivityIndicator size="small" color={c.amber} />
+          ) : (
+            <Text style={{ color: c.amber, fontWeight: '800', fontSize: 13 }}>↻ Update</Text>
+          )}
         </Pressable>
       )}
 
+      {/* Tab Switcher */}
+      <View style={[styles.tabBar, { backgroundColor: c.card, borderColor: c.border }]}>
+        {(
+          [
+            { key: 'balances', label: `Balances` },
+            { key: 'expenses', label: `Expenses (${expenses.length})` },
+            { key: 'settle', label: `Settle (${transfers.length})` },
+          ] as const
+        ).map((t) => {
+          const active = activeTab === t.key;
+          return (
+            <Pressable
+              key={t.key}
+              onPress={() => setActiveTab(t.key)}
+              style={[
+                styles.tabBtn,
+                active && { backgroundColor: c.primary },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: active ? '#FFFFFF' : c.textSecondary,
+                  fontWeight: '700',
+                  fontSize: 12.5,
+                }}
+              >
+                {t.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
       {/* Settle Up Suggestions */}
+      {activeTab === 'settle' && (
       <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
         <Text style={[styles.sectionTitle, { color: c.text }]}>Who Owes Whom</Text>
         {transfers.length === 0 ? (
@@ -148,18 +205,24 @@ export default function ExpensesScreen() {
                 </Text>
               </View>
               <Pressable
+                disabled={busyKey !== null}
                 onPress={() => handleMarkPaid(t.fromUserId, t.toUserId, t.amount)}
-                style={[styles.smallBtn, { backgroundColor: c.greenSoft }]}
+                style={[styles.smallBtn, { backgroundColor: c.greenSoft, minWidth: 82, alignItems: 'center' }]}
               >
-                <Text style={{ color: c.green, fontWeight: '700', fontSize: 12 }}>Mark Paid</Text>
+                {busyKey === `pay_${t.fromUserId}_${t.toUserId}` ? (
+                  <ActivityIndicator size="small" color={c.green} />
+                ) : (
+                  <Text style={{ color: c.green, fontWeight: '700', fontSize: 12 }}>Mark Paid</Text>
+                )}
               </Pressable>
             </View>
           ))
         )}
       </View>
+      )}
 
       {/* Pending / Confirmed Settlements */}
-      {settlements.length > 0 && (
+      {activeTab === 'settle' && settlements.length > 0 && (
         <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
           <Text style={[styles.sectionTitle, { color: c.text }]}>Repayments Log</Text>
           {settlements.map((s) => (
@@ -174,10 +237,15 @@ export default function ExpensesScreen() {
               </View>
               {s.status === 'pending' ? (
                 <Pressable
-                  onPress={() => confirmSettlement(s.id)}
-                  style={[styles.smallBtn, { backgroundColor: c.primarySoft }]}
+                  disabled={busyKey !== null}
+                  onPress={() => runBusy(`confirm_${s.id}`, () => confirmSettlement(s.id))}
+                  style={[styles.smallBtn, { backgroundColor: c.primarySoft, minWidth: 72, alignItems: 'center' }]}
                 >
-                  <Text style={{ color: c.primary, fontWeight: '700', fontSize: 12 }}>Confirm</Text>
+                  {busyKey === `confirm_${s.id}` ? (
+                    <ActivityIndicator size="small" color={c.primary} />
+                  ) : (
+                    <Text style={{ color: c.primary, fontWeight: '700', fontSize: 12 }}>Confirm</Text>
+                  )}
                 </Pressable>
               ) : (
                 <Ionicons name="checkmark-circle" size={22} color={c.green} />
@@ -188,19 +256,27 @@ export default function ExpensesScreen() {
       )}
 
       {/* Member Balance Breakdown — Tap any member to see where they spent */}
+      {activeTab === 'balances' && (
       <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
           <Text style={[styles.sectionTitle, { color: c.text }]}>
             Balance Sheet ({balances.length}/{db.Users.length})
           </Text>
           <Pressable
-            onPress={async () => {
-              await recalculateAllPicnicSplits(id);
-              Alert.alert('Updated!', `Re-split all expenses across all ${db.Users.length} families.`);
-            }}
-            style={[styles.smallBtn, { backgroundColor: c.blueSoft }]}
+            disabled={busyKey !== null}
+            onPress={() =>
+              runBusy('resplit_all', async () => {
+                await recalculateAllPicnicSplits(id);
+                Alert.alert('Updated!', `Re-split all expenses across all ${db.Users.length} families.`);
+              })
+            }
+            style={[styles.smallBtn, { backgroundColor: c.blueSoft, minWidth: 96, alignItems: 'center' }]}
           >
-            <Text style={{ color: c.blue, fontWeight: '700', fontSize: 12 }}>↻ Re-split All</Text>
+            {busyKey === 'resplit_all' ? (
+              <ActivityIndicator size="small" color={c.blue} />
+            ) : (
+              <Text style={{ color: c.blue, fontWeight: '700', fontSize: 12 }}>↻ Re-split All</Text>
+            )}
           </Pressable>
         </View>
         <Text style={{ color: c.textMuted, fontSize: 11, marginTop: -6 }}>
@@ -292,10 +368,17 @@ export default function ExpensesScreen() {
           );
         })}
       </View>
+      )}
 
       {/* Expense List */}
+      {activeTab === 'expenses' && (
       <View style={{ gap: 10 }}>
         <Text style={[styles.sectionTitle, { color: c.text }]}>All Expenses ({expenses.length})</Text>
+        {expenses.length === 0 ? (
+          <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border, alignItems: 'center', paddingVertical: 24 }]}>
+            <Text style={{ color: c.textMuted, fontSize: 13 }}>No expenses added yet.</Text>
+          </View>
+        ) : null}
         {expenses.map((e) => {
           const ep = payers.filter((p) => p.expense_id === e.id);
           const paidText = ep.map((p) => `${userName(p.user_id)} ${formatINR(p.amount_paid)}`).join(', ');
@@ -325,12 +408,19 @@ export default function ExpensesScreen() {
                   </Pressable>
                   {e.split_type !== 'custom' && e.split_type !== 'selected' && (
                     <Pressable
-                      onPress={async () => {
-                        await recalculateExpenseSplits(e.id);
-                        Alert.alert('Re-split Done', `"${e.title}" updated for all current members.`);
-                      }}
+                      disabled={busyKey !== null}
+                      onPress={() =>
+                        runBusy(`split_${e.id}`, async () => {
+                          await recalculateExpenseSplits(e.id);
+                          Alert.alert('Re-split Done', `"${e.title}" updated for all current members.`);
+                        })
+                      }
                     >
-                      <Ionicons name="refresh-outline" size={16} color={c.blue} />
+                      {busyKey === `split_${e.id}` ? (
+                        <ActivityIndicator size="small" color={c.blue} />
+                      ) : (
+                        <Ionicons name="refresh-outline" size={16} color={c.blue} />
+                      )}
                     </Pressable>
                   )}
                   <Pressable
@@ -349,13 +439,29 @@ export default function ExpensesScreen() {
           );
         })}
       </View>
+      )}
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { padding: 16, gap: 14, paddingBottom: 36 },
-  summaryCard: { borderRadius: 20, padding: 18, gap: 4 },
+  summaryCard: { borderRadius: 20, padding: 16, gap: 4 },
+  tabBar: {
+    flexDirection: 'row',
+    padding: 4,
+    borderRadius: 14,
+    borderWidth: 1,
+    gap: 4,
+  },
+  tabBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    paddingHorizontal: 6,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   row: { flexDirection: 'row', gap: 10 },
   heroBtn: { flex: 1, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },
   card: { borderRadius: 16, padding: 15, borderWidth: 1, gap: 10 },

@@ -53,5 +53,24 @@ cd android
 .\gradlew.bat assembleRelease
 ```
 
+## How to Release a New Version (APK Update)
+1. **Bump version in 3 files:**
+   - `mobile/src/constants/config.ts` → `APP_VERSION = '2.3'`
+   - `mobile/app.json` → `"version": "2.3.0"`
+   - `mobile/android/app/build.gradle` → increment `versionCode` by `1` (e.g. `2` → `3`) and set `versionName "2.3.0"`
+2. **Build the release APK locally (PowerShell):**
+   ```powershell
+   cd E:\Projects\Adda_Zone_Picnic\mobile\android
+   .\gradlew.bat assembleRelease -PreactNativeArchitectures=arm64-v8a
+   ```
+   Output: `mobile\android\app\build\outputs\apk\release\app-release.apk`
+3. **Upload to Google Drive:**
+   - Upload the APK into the `App_Releases` subfolder inside the shared Drive folder (e.g. `AddaZonePicnic-v2.3.apk`).
+   - Right-click → **Share** → **Anyone with the link** (Viewer) → **Copy link**.
+4. **Publish inside the app (Admin only):**
+   - Open **Drive & Profile → App Update → Publish New APK**.
+   - Enter the new **Latest Version**, paste the Google Drive share link, add a short **What's new** note, and save.
+   - Everyone on an older version will automatically see the update popup.
+
 ## Backend Setup
 See [backend/SETUP.md](backend/SETUP.md). Friends need **zero setup** — install the APK, pick/join their profile, set a 4-digit PIN on first login, and start planning.

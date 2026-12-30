@@ -11,8 +11,10 @@ import {
   View,
 } from 'react-native';
 
+import { APP_VERSION } from '@/constants/config';
 import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
+import { isNewerVersion, normalizeApkDownloadUrl } from '@/lib/appUpdate';
 import { pingDrive } from '@/lib/driveApi';
 
 export default function SettingsScreen() {
@@ -45,6 +47,48 @@ export default function SettingsScreen() {
   );
   const [groupName, setGroupName] = useState(getSetting('group_name', activeWorkspace.name));
   const [defaultKidRatio, setDefaultKidRatio] = useState(getSetting('default_kid_share_ratio', '0.5'));
+
+  // App Update (published via Sheet Settings tab)
+  const [latestAppVersion, setLatestAppVersion] = useState(getSetting('latest_app_version', ''));
+  const [apkDownloadUrl, setApkDownloadUrl] = useState(getSetting('apk_download_url', ''));
+  const [updateNotes, setUpdateNotes] = useState(getSetting('update_notes', ''));
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      await refreshFromDrive();
+      const latest = getSetting('latest_app_version', '').trim();
+      const url = normalizeApkDownloadUrl(getSetting('apk_download_url', ''));
+      if (latest && url && isNewerVersion(APP_VERSION, latest)) {
+        Alert.alert(
+          `Update Available (v${latest})`,
+          getSetting('update_notes', 'Tap Download to install the latest version.'),
+          [
+            { text: 'Later', style: 'cancel' },
+            { text: 'Download APK', onPress: () => Linking.openURL(url) },
+          ]
+        );
+      } else {
+        Alert.alert('Up to date', `You are running the latest version (v${APP_VERSION}).`);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handlePublishUpdate = async () => {
+    if (!latestAppVersion.trim() || !apkDownloadUrl.trim()) {
+      Alert.alert('Required', 'Enter both latest version (e.g. 2.2) and Google Drive APK link.');
+      return;
+    }
+    await saveDriveSettings({
+      latest_app_version: latestAppVersion.trim(),
+      apk_download_url: apkDownloadUrl.trim(),
+      update_notes: updateNotes.trim(),
+    });
+    Alert.alert('Published!', `Users below v${latestAppVersion.trim()} will see the update popup.`);
+  };
 
   // New Workspace form
   const [addingWs, setAddingWs] = useState(false);
@@ -395,6 +439,62 @@ export default function SettingsScreen() {
           </View>
         ) : null}
       </View>
+
+      {/* App Update */}
+      <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
+        <Text style={[styles.sectionTitle, { color: c.text }]}>
+          App Update (v{APP_VERSION})
+        </Text>
+        <Pressable
+          disabled={checkingUpdate}
+          onPress={handleCheckUpdate}
+          style={[styles.outlineBtn, { borderColor: c.primary }]}
+        >
+          <Text style={{ color: c.primary, fontWeight: '700' }}>
+            {checkingUpdate ? 'Checking…' : 'Check for Update'}
+          </Text>
+        </Pressable>
+
+        {isAdmin && (
+          <View style={{ gap: 8, marginTop: 6 }}>
+            <Text style={[styles.label, { color: c.textSecondary }]}>
+              Publish New APK (Admin)
+            </Text>
+            <TextInput
+              placeholder="Latest Version (e.g. 2.2)"
+              placeholderTextColor={c.textMuted}
+              value={latestAppVersion}
+              onChangeText={setLatestAppVersion}
+              style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.bg }]}
+            />
+            <TextInput
+              placeholder="Google Drive APK share link"
+              placeholderTextColor={c.textMuted}
+              autoCapitalize="none"
+              value={apkDownloadUrl}
+              onChangeText={setApkDownloadUrl}
+              style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.bg }]}
+            />
+            <TextInput
+              placeholder="What's new (optional)"
+              placeholderTextColor={c.textMuted}
+              value={updateNotes}
+              onChangeText={setUpdateNotes}
+              style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.bg }]}
+            />
+            <Pressable
+              onPress={handlePublishUpdate}
+              style={[styles.primaryBtn, { backgroundColor: c.primary }]}
+            >
+              <Text style={{ color: c.primaryText, fontWeight: '700' }}>Publish Update</Text>
+            </Pressable>
+          </View>
+        )}
+      </View>
+
+      <Text style={{ color: c.textMuted, fontSize: 12, textAlign: 'center', marginTop: 4 }}>
+        Adda Zone Picnic · Version {APP_VERSION}
+      </Text>
     </ScrollView>
   );
 }

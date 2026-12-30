@@ -26,6 +26,17 @@ export default function MembersScreen() {
   const [kids, setKids] = useState('0');
   const [pin, setPin] = useState('');
   const [role, setRole] = useState<'admin' | 'member'>('member');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const filteredUsers = db.Users.filter((u) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      String(u.name ?? '').toLowerCase().includes(q) ||
+      String(u.family_name ?? '').toLowerCase().includes(q) ||
+      String(u.phone ?? '').toLowerCase().includes(q)
+    );
+  });
 
   const resetForm = () => {
     setEditingId(null);
@@ -204,7 +215,27 @@ export default function MembersScreen() {
         </View>
       )}
 
-      {db.Users.map((u) => {
+      <View
+        style={[
+          styles.searchWrap,
+          { backgroundColor: c.card, borderColor: c.border },
+        ]}
+      >
+        <TextInput
+          placeholder="Search friend, family or phone..."
+          placeholderTextColor={c.textMuted}
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+          style={[styles.searchInput, { color: c.text }]}
+        />
+        {searchQuery ? (
+          <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+            <Text style={{ color: c.textMuted, fontWeight: '700', fontSize: 15 }}>✕</Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {filteredUsers.map((u) => {
         const loc = (db.Live_Locations || []).find((l) => l.user_id === u.id && l.is_sharing);
         return (
           <View
@@ -305,6 +336,14 @@ const styles = StyleSheet.create({
   btnSmall: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999 },
   card: { padding: 14, borderRadius: 16, borderWidth: 1, gap: 10 },
   input: { borderWidth: 1, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10, fontSize: 14 },
+  searchWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+  },
+  searchInput: { flex: 1, paddingVertical: 9, fontSize: 14 },
   primaryBtn: { paddingVertical: 12, borderRadius: 12, alignItems: 'center' },
   memberCard: {
     flexDirection: 'row',

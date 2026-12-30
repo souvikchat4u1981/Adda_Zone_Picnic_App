@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Platform,
@@ -11,13 +12,21 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useColorScheme,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ChatBubble } from '@/components/ChatBubble';
+import { EmojiStickerPicker } from '@/components/EmojiStickerPicker';
 import { GroupLiveMap, type MapPin } from '@/components/GroupLiveMap';
 import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
+import {
+  formatChatDayLabel,
+  getChatDateKey,
+  getChatTheme,
+} from '@/lib/chatUtils';
 import {
   callPhone,
   openInMaps,
@@ -27,14 +36,42 @@ import {
 
 export default function SubGroupDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const scheme = useColorScheme();
+  const isDark = scheme === 'dark';
   const c = usePalette();
+  const theme = getChatTheme(isDark);
   const insets = useSafeAreaInsets();
-  const { db, currentUser, sendGroupMessage, toggleGroupMember, pingUser, addReminder } = useApp();
+  const { db, currentUser, sendGroupMessage, toggleGroupMember, pingUser, addReminder, isConnected, refreshFromDrive } = useApp();
 
+  const scrollRef = useRef<any>(null);
+  const prevCountRef = useRef(0);
   const [tab, setTab] = useState<'chat' | 'members'>('chat');
   const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [calling, setCalling] = useState(false);
+  const [showEmojiTray, setShowEmojiTray] = useState(false);
 
   const group = (db.Sub_Groups || []).find((g) => g.id === id);
+  const messages = [...(db.Group_Messages || [])]
+    .filter((m) => m.group_id === id)
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+
+  useEffect(() => {
+    if (!isConnected) return;
+    const timer = setInterval(() => {
+      refreshFromDrive();
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [isConnected, refreshFromDrive]);
+
+  useEffect(() => {
+    if (tab === 'chat' && messages.length > prevCountRef.current) {
+      const animated = prevCountRef.current > 0;
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated }), 60);
+    }
+    prevCountRef.current = messages.length;
+  }, [messages.length, tab]);
+
   if (!group) {
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: c.bg }}>
@@ -44,14 +81,18 @@ export default function SubGroupDetailScreen() {
   }
 
   const memberIds: string[] = JSON.parse(group.member_ids_json || '[]');
-  const messages = (db.Group_Messages || []).filter((m) => m.group_id === id);
   const userName = (uid: string) => db.Users.find((u) => u.id === uid)?.name ?? 'Friend';
 
   const handleSend = async () => {
-    if (!text.trim()) return;
+    if (!text.trim() || sending) return;
     const msg = text.trim();
     setText('');
-    await sendGroupMessage(id, msg);
+    setSending(true);
+    try {
+      await sendGroupMessage(id, msg);
+    } finally {
+      setSending(false);
+    }
   };
 
   const handlePing = async (targetUserId: string, name: string) => {
@@ -60,25 +101,31 @@ export default function SubGroupDetailScreen() {
   };
 
   const handleCallAll = async () => {
-    const memberNames = memberIds.map((uid) => userName(uid)).join(', ');
-    const callText = `📢 @all — Cholo sobai ${group.name}-e chole esho!`;
-    await addReminder({
-      picnic_id: '',
-      group_id: group.id,
-      type: 'meetup',
-      target_user_id: '',
-      title: `${group.emoji || '👥'} ${group.name} Call`,
-      message: callText,
-      remind_at: new Date().toISOString(),
-      location: '',
-      map_url: '',
-      created_by: currentUser?.id || 'u1',
-      is_broadcast: true,
-    });
-    await sendGroupMessage(group.id, callText);
-    await Share.share({
-      message: `${group.emoji || '👥'} *${group.name}*\n${callText}\nMembers: ${memberNames}`,
-    });
+    if (calling) return;
+    setCalling(true);
+    try {
+      const memberNames = memberIds.map((uid) => userName(uid)).join(', ');
+      const callText = `📢 @all — Cholo sobai ${group.name}-e chole esho!`;
+      await addReminder({
+        picnic_id: '',
+        group_id: group.id,
+        type: 'meetup',
+        target_user_id: '',
+        title: `${group.emoji || '👥'} ${group.name} Call`,
+        message: callText,
+        remind_at: new Date().toISOString(),
+        location: '',
+        map_url: '',
+        created_by: currentUser?.id || 'u1',
+        is_broadcast: true,
+      });
+      await sendGroupMessage(group.id, callText);
+      await Share.share({
+        message: `${group.emoji || '👥'} *${group.name}*\n${callText}\nMembers: ${memberNames}`,
+      });
+    } finally {
+      setCalling(false);
+    }
   };
 
   return (
@@ -96,10 +143,15 @@ export default function SubGroupDetailScreen() {
           </Text>
         </View>
         <Pressable
+          disabled={calling}
           onPress={handleCallAll}
-          style={[styles.toggleBtn, { backgroundColor: c.amberSoft }]}
+          style={[styles.toggleBtn, { backgroundColor: c.amberSoft, minWidth: 86, alignItems: 'center' }]}
         >
-          <Text style={{ color: c.amber, fontWeight: '800', fontSize: 12 }}>📢 Call All</Text>
+          {calling ? (
+            <ActivityIndicator size="small" color={c.amber} />
+          ) : (
+            <Text style={{ color: c.amber, fontWeight: '800', fontSize: 12 }}>📢 Call All</Text>
+          )}
         </Pressable>
       </View>
 
@@ -124,64 +176,117 @@ export default function SubGroupDetailScreen() {
       </View>
 
       {tab === 'chat' ? (
-        <>
+        <View style={{ flex: 1, backgroundColor: theme.wallpaper }}>
           <ScrollView
-          contentContainerStyle={[
-            styles.chatContainer,
-            { paddingBottom: Math.max(insets.bottom, 16) + 20 },
-          ]}
-          keyboardShouldPersistTaps="handled"
-        >
+            ref={scrollRef}
+            contentContainerStyle={[
+              styles.chatContainer,
+              { paddingBottom: 14 },
+            ]}
+            keyboardShouldPersistTaps="handled"
+            onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: false })}
+          >
             {messages.length === 0 ? (
-              <Text style={{ color: c.textMuted, textAlign: 'center', marginTop: 20 }}>
-                No messages yet — say hi!
-              </Text>
+              <View style={[styles.dayPill, { backgroundColor: theme.dayPillBg, marginTop: 24 }]}>
+                <Text style={{ color: theme.dayPillText, fontSize: 12 }}>
+                  No messages yet — say hi!
+                </Text>
+              </View>
             ) : (
-              messages.map((m) => {
+              messages.map((m, idx) => {
+                const prev = idx > 0 ? messages[idx - 1] : null;
+                const dayKey = getChatDateKey(m.created_at);
+                const prevDayKey = prev ? getChatDateKey(prev.created_at) : '';
+                const showDayPill = dayKey !== prevDayKey;
+                const isFirstInGroup = showDayPill || !prev || prev.sender_id !== m.sender_id;
                 const mine = m.sender_id === currentUser?.id;
+
                 return (
-                  <View
-                    key={m.id}
-                    style={[
-                      styles.bubble,
-                      mine
-                        ? { alignSelf: 'flex-end', backgroundColor: c.primary }
-                        : { alignSelf: 'flex-start', backgroundColor: c.card, borderColor: c.border, borderWidth: 1 },
-                    ]}
-                  >
-                    {!mine && (
-                      <Text style={{ color: c.primary, fontWeight: '700', fontSize: 11 }}>
-                        {userName(m.sender_id)}
-                      </Text>
-                    )}
-                    <Text style={{ color: mine ? '#fff' : c.text, fontSize: 14 }}>{m.text}</Text>
-                  </View>
+                  <React.Fragment key={m.id}>
+                    {showDayPill && formatChatDayLabel(m.created_at) ? (
+                      <View style={[styles.dayPill, { backgroundColor: theme.dayPillBg }]}>
+                        <Text style={{ color: theme.dayPillText, fontSize: 11.5, fontWeight: '600' }}>
+                          {formatChatDayLabel(m.created_at)}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <ChatBubble
+                      text={m.text}
+                      senderId={m.sender_id}
+                      senderName={userName(m.sender_id)}
+                      createdAt={m.created_at}
+                      isMine={mine}
+                      showSender={isFirstInGroup}
+                      isFirstInGroup={isFirstInGroup}
+                      theme={theme}
+                      isDark={isDark}
+                    />
+                  </React.Fragment>
                 );
               })
             )}
           </ScrollView>
           <View
             style={[
-              styles.composer,
+              styles.composerOuter,
               {
-                backgroundColor: c.card,
-                borderTopColor: c.border,
-                paddingBottom: Math.max(insets.bottom, 10),
+                backgroundColor: theme.composerBg,
+                paddingBottom: Platform.OS === 'android' ? Math.max(insets.bottom, 18) + 14 : Math.max(insets.bottom, 10),
               },
             ]}
           >
-            <TextInput
-              placeholder={`Message ${group.name}...`}
-              placeholderTextColor={c.textMuted}
-              value={text}
-              onChangeText={setText}
-              style={[styles.msgInput, { color: c.text, backgroundColor: c.bg, borderColor: c.border }]}
-            />
-            <Pressable onPress={handleSend} style={[styles.sendBtn, { backgroundColor: c.primary }]}>
-              <Ionicons name="send" size={18} color="#fff" />
-            </Pressable>
+            {showEmojiTray ? (
+              <EmojiStickerPicker
+                theme={theme}
+                isDark={isDark}
+                onSelectEmoji={(em) => setText((prev) => prev + em)}
+                onSelectSticker={async (st) => {
+                  setShowEmojiTray(false);
+                  await sendGroupMessage(id, st);
+                }}
+                onBackspace={() => setText((prev) => Array.from(prev).slice(0, -1).join(''))}
+              />
+            ) : null}
+            <View style={styles.composerRow}>
+              <View style={[styles.inputPill, { backgroundColor: theme.inputBg }]}>
+                <Pressable
+                  onPress={() => setShowEmojiTray((v) => !v)}
+                  hitSlop={6}
+                  style={styles.iconBtn}
+                >
+                  <Ionicons
+                    name={showEmojiTray ? 'keypad-outline' : 'happy-outline'}
+                    size={22}
+                    color={showEmojiTray ? theme.accent : c.textMuted}
+                  />
+                </Pressable>
+                <TextInput
+                  placeholder={`Message ${group.name}...`}
+                  placeholderTextColor={c.textMuted}
+                  value={text}
+                  onChangeText={setText}
+                  multiline
+                  maxLength={1000}
+                  style={[styles.msgInput, { color: c.text }]}
+                />
+              </View>
+              <Pressable
+                disabled={sending || !text.trim()}
+                onPress={async () => {
+                  setShowEmojiTray(false);
+                  await handleSend();
+                }}
+                style={[styles.sendBtn, { backgroundColor: theme.sendBg, opacity: sending || !text.trim() ? 0.55 : 1 }]}
+              >
+                {sending ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Ionicons name="send" size={18} color="#fff" />
+                )}
+              </Pressable>
+            </View>
           </View>
-        </>
+        </View>
       ) : (
         <ScrollView
           contentContainerStyle={[
@@ -290,17 +395,46 @@ const styles = StyleSheet.create({
   },
   tabRow: { flexDirection: 'row', borderBottomWidth: 1 },
   tabBtn: { flex: 1, paddingVertical: 12, alignItems: 'center' },
-  chatContainer: { padding: 14, gap: 10, paddingBottom: 24 },
-  bubble: { maxWidth: '82%', paddingHorizontal: 13, paddingVertical: 9, borderRadius: 14 },
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    padding: 10,
-    borderTopWidth: 1,
+  chatContainer: { paddingHorizontal: 10, paddingTop: 10, paddingBottom: 14 },
+  dayPill: {
+    alignSelf: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 8,
+    marginVertical: 8,
+    elevation: 1,
   },
-  msgInput: { flex: 1, borderWidth: 1, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 9, fontSize: 14 },
-  sendBtn: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center' },
+  bubble: { maxWidth: '82%', paddingHorizontal: 13, paddingVertical: 9, borderRadius: 14 },
+  composerOuter: {
+    paddingHorizontal: 8,
+    paddingTop: 6,
+    gap: 6,
+  },
+  composerRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 6,
+  },
+  inputPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    borderRadius: 22,
+    paddingHorizontal: 8,
+  },
+  iconBtn: {
+    paddingHorizontal: 6,
+    paddingBottom: 10,
+  },
+  msgInput: {
+    flex: 1,
+    paddingHorizontal: 6,
+    paddingTop: 10,
+    paddingBottom: 10,
+    fontSize: 15,
+    maxHeight: 110,
+  },
+  sendBtn: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
   memberCard: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 import { DEFAULT_WORKSPACE } from '@/constants/config';
 import { createEmptyDb, DEMO_DB } from '@/lib/demoData';
@@ -40,6 +40,8 @@ const makeId = (prefix: string) =>
 interface AppContextValue {
   ready: boolean;
   syncing: boolean;
+  syncStatus: 'idle' | 'syncing' | 'saved' | 'error';
+  syncPendingCount: number;
   lastError: string | null;
   db: DatabaseSnapshot;
   currentUser: User | null;
@@ -89,7 +91,7 @@ interface AppContextValue {
     mimeType: string;
     caption?: string;
   }) => Promise<Photo>;
-  sendMessage: (picnic_id: string, text: string, is_pinned?: boolean) => Promise<void>;
+  sendMessage: (picnic_id: string, text: string, is_pinned?: boolean, reply_to_id?: string, image_url?: string) => Promise<void>;
   togglePinMessage: (messageId: string) => Promise<void>;
   createPoll: (picnic_id: string, question: string, options: string[]) => Promise<void>;
   votePoll: (pollId: string, optionIndex: number) => Promise<void>;
@@ -124,7 +126,12 @@ const AppContext = createContext<AppContextValue | null>(null);
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'saved' | 'error'>('idle');
+  const [syncPendingCount, setSyncPendingCount] = useState(0);
   const [lastError, setLastError] = useState<string | null>(null);
+  const pendingWritesRef = useRef(0);
+  const writeVersionRef = useRef(0);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [db, setDb] = useState<DatabaseSnapshot>(DEMO_DB);
   const [userId, setUserId] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([DEFAULT_WORKSPACE]);
@@ -153,13 +160,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await AsyncStorage.setItem(STORAGE_WORKSPACES_KEY, JSON.stringify(next));
   }, []);
 
+  const runSync = useCallback(async (task: () => Promise<unknown>) => {
+    if (savedTimerRef.current) {
+      clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = null;
+    }
+    pendingWritesRef.current += 1;
+    writeVersionRef.current += 1;
+    setSyncPendingCount(pendingWritesRef.current);
+    setSyncStatus('syncing');
+    setLastError(null);
+    try {
+      await task();
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+      setSyncPendingCount(pendingWritesRef.current);
+      if (pendingWritesRef.current === 0) {
+        setSyncStatus('saved');
+        savedTimerRef.current = setTimeout(() => {
+          setSyncStatus('idle');
+        }, 2000);
+      }
+    } catch (err) {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+      setSyncPendingCount(pendingWritesRef.current);
+      setLastError(err instanceof Error ? err.message : 'Sync failed');
+      setSyncStatus('error');
+    }
+  }, []);
+
   const refreshFromDriveWithConfig = useCallback(
     async (cfg: SyncConfig, wsId?: string) => {
       if (!cfg.scriptUrl.trim()) return;
+      // Don't overwrite optimistic local state while a write is still saving to Google Sheets
+      if (pendingWritesRef.current > 0) return;
+      const versionAtStart = writeVersionRef.current;
       setSyncing(true);
       setLastError(null);
       try {
         const remote = await fetchBootstrap(cfg);
+        // If user performed a write while this GET was in flight, skip stale snapshot
+        if (pendingWritesRef.current > 0 || writeVersionRef.current !== versionAtStart) {
+          return;
+        }
         await persistDb(remote, wsId);
         const targetWs = wsId ?? activeWorkspaceId;
         setWorkspaces((prev) => {
@@ -359,11 +401,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         await loginAs(user.id);
       }
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Users', row: user });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'insert',
+            table: 'Users',
+            row: user,
+            actorId: currentUser?.id || user.id,
+          })
+        );
       }
       return user;
     },
-    [db, isConnected, loginAs, persistDb, syncConfig, userId]
+    [currentUser?.id, db, isConnected, loginAs, persistDb, runSync, syncConfig, userId]
   );
 
   const updateUser = useCallback(
@@ -371,10 +420,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const nextUsers = db.Users.map((u) => (u.id === id ? { ...u, ...patch } : u));
       await persistDb({ ...db, Users: nextUsers });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'update', table: 'Users', id, patch, actorId: currentUser?.id || '' });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'update',
+            table: 'Users',
+            id,
+            patch,
+            actorId: currentUser?.id || id,
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const deleteUser = useCallback(
@@ -388,10 +445,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         await logout();
       }
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'delete', table: 'Users', id, actorId: currentUser?.id || '' });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'delete',
+            table: 'Users',
+            id,
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, logout, persistDb, syncConfig, userId]
+    [currentUser?.id, db, isConnected, logout, persistDb, runSync, syncConfig, userId]
   );
 
   // Auto-register Expo Push Token when a user logs in (remote lock-screen alerts)
@@ -526,15 +590,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : db.Expense_Splits,
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, {
-          action: 'upsert',
-          table: 'RSVPs',
-          row,
-          matchKeys: ['picnic_id', 'user_id'],
-        });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'upsert',
+            table: 'RSVPs',
+            row,
+            matchKeys: ['picnic_id', 'user_id'],
+            actorId: currentUser?.id || input.user_id,
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const addExpense = useCallback(
@@ -570,10 +637,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Expense_Splits: [...db.Expense_Splits, ...splits],
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'addExpense', expense, payers, splits });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'addExpense',
+            expense,
+            payers,
+            splits,
+            actorId: currentUser?.id || expense.created_by || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const updateExpense = useCallback(
@@ -610,11 +685,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Expense_Splits: [...db.Expense_Splits.filter((s) => s.expense_id !== expenseId), ...splits],
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId });
-        await postDriveAction(syncConfig, { action: 'addExpense', expense, payers, splits });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'updateExpense',
+            expense,
+            payers,
+            splits,
+            actorId: currentUser?.id || expense.created_by || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const deleteExpense = useCallback(
@@ -626,10 +708,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Expense_Splits: db.Expense_Splits.filter((s) => s.expense_id !== expenseId),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId, actorId: currentUser?.id || '' });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'deleteExpense',
+            expenseId,
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const recalculateExpenseSplits = useCallback(
@@ -638,7 +726,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!expense || expense.split_type === 'custom' || expense.split_type === 'selected') return;
       const picnic = db.Picnics.find((p) => p.id === expense.picnic_id);
       const rsvps = db.RSVPs.filter((r) => r.picnic_id === expense.picnic_id);
-      const payers = db.Expense_Payers.filter((p) => p.expense_id === expenseId);
 
       const newSplitsRaw = computeSplits({
         totalAmount: Number(expense.total_amount || 0),
@@ -665,16 +752,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
 
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId });
-        await postDriveAction(syncConfig, {
-          action: 'addExpense',
-          expense,
-          payers: payers.map((p) => ({ user_id: p.user_id, amount_paid: p.amount_paid })),
-          splits: newSplitsRaw,
-        });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'updateSplits',
+            actorId: currentUser?.id || '',
+            items: [
+              {
+                expense_id: expense.id,
+                picnic_id: expense.picnic_id,
+                title: expense.title,
+                splits: newSplitsRaw,
+              },
+            ],
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const recalculateAllPicnicSplits = useCallback(
@@ -689,6 +783,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const updatedIds = new Set(targetExpenses.map((e) => e.id));
       const newSplits: ExpenseSplit[] = [];
+      const payloadItems: Array<{
+        expense_id: string;
+        picnic_id: string;
+        title: string;
+        splits: Array<{ user_id: string; share_amount: number }>;
+      }> = [];
 
       for (const expense of targetExpenses) {
         const computed = computeSplits({
@@ -707,19 +807,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             share_amount: round2(s.share_amount),
           });
         });
-
-        if (isConnected) {
-          const payers = db.Expense_Payers.filter((p) => p.expense_id === expense.id);
-          await postDriveAction(syncConfig, { action: 'deleteExpense', expenseId: expense.id });
-          await postDriveAction(syncConfig, {
-            action: 'addExpense',
-            expense,
-            payers: payers.map((p) => ({ user_id: p.user_id, amount_paid: p.amount_paid })),
-            splits: computed,
-          });
-        }
+        payloadItems.push({
+          expense_id: expense.id,
+          picnic_id: picnicId,
+          title: expense.title,
+          splits: computed,
+        });
       }
 
+      // Instant local update first
       await persistDb({
         ...db,
         Expense_Splits: [
@@ -727,8 +823,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ...newSplits,
         ],
       });
+
+      if (isConnected) {
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'updateSplits',
+            actorId: currentUser?.id || '',
+            items: payloadItems,
+          })
+        );
+      }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const addSettlement = useCallback(
@@ -741,10 +847,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Settlements: [row, ...db.Settlements] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Settlements', row });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'insert',
+            table: 'Settlements',
+            row,
+            actorId: currentUser?.id || input.from_user_id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const confirmSettlement = useCallback(
@@ -755,15 +868,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Settlements: db.Settlements.map((s) => (s.id === settlementId ? { ...s, ...patch } : s)),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, {
-          action: 'update',
-          table: 'Settlements',
-          id: settlementId,
-          patch,
-        });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'update',
+            table: 'Settlements',
+            id: settlementId,
+            patch,
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const uploadPhoto = useCallback(
@@ -823,23 +939,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendMessage = useCallback(
-    async (picnic_id: string, text: string, is_pinned = false) => {
+    async (picnic_id: string, text: string, is_pinned = false, reply_to_id = '', image_url = '') => {
       const msg: Message = {
         id: makeId('m'),
         picnic_id,
         sender_id: currentUser?.id || 'u1',
         text: text.trim(),
-        image_url: '',
-        reply_to_id: '',
+        image_url,
+        reply_to_id,
         is_pinned,
         created_at: new Date().toISOString(),
       };
       await persistDb({ ...db, Messages: [...db.Messages, msg] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Messages', row: msg });
+        void runSync(() =>
+          postDriveAction(syncConfig, { action: 'insert', table: 'Messages', row: msg })
+        );
       }
     },
-    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const togglePinMessage = useCallback(
@@ -852,15 +970,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Messages: db.Messages.map((m) => (m.id === messageId ? { ...m, is_pinned } : m)),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, {
-          action: 'update',
-          table: 'Messages',
-          id: messageId,
-          patch: { is_pinned },
-        });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'update',
+            table: 'Messages',
+            id: messageId,
+            patch: { is_pinned },
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const createPoll = useCallback(
@@ -877,10 +998,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Polls: [poll, ...db.Polls] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Polls', row: poll });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'insert',
+            table: 'Polls',
+            row: poll,
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const votePoll = useCallback(
@@ -896,15 +1024,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Polls: db.Polls.map((p) => (p.id === pollId ? { ...p, votes_json } : p)),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, {
-          action: 'update',
-          table: 'Polls',
-          id: pollId,
-          patch: { votes_json },
-        });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'update',
+            table: 'Polls',
+            id: pollId,
+            patch: { votes_json },
+            actorId: uid,
+          })
+        );
       }
     },
-    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const addActivity = useCallback(
@@ -916,10 +1047,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Activities: [...db.Activities, row] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Activities', row });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'insert',
+            table: 'Activities',
+            row,
+            actorId: currentUser?.id || input.created_by || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const toggleActivityStatus = useCallback(
@@ -932,15 +1070,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Activities: db.Activities.map((a) => (a.id === activityId ? { ...a, status } : a)),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, {
-          action: 'update',
-          table: 'Activities',
-          id: activityId,
-          patch: { status },
-        });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'update',
+            table: 'Activities',
+            id: activityId,
+            patch: { status },
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const deleteActivity = useCallback(
@@ -950,10 +1091,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Activities: db.Activities.filter((a) => a.id !== activityId),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'delete', table: 'Activities', id: activityId });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'delete',
+            table: 'Activities',
+            id: activityId,
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const addReminder = useCallback(
@@ -965,10 +1113,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Reminders: [row, ...db.Reminders] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Reminders', row });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'insert',
+            table: 'Reminders',
+            row,
+            actorId: currentUser?.id || input.created_by || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const deleteReminder = useCallback(
@@ -978,10 +1133,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         Reminders: db.Reminders.filter((r) => r.id !== reminderId),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'delete', table: 'Reminders', id: reminderId });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'delete',
+            table: 'Reminders',
+            id: reminderId,
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const updateMyLocation = useCallback(
@@ -1067,11 +1229,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Sub_Groups: [row, ...(db.Sub_Groups || [])] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Sub_Groups', row });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'insert',
+            table: 'Sub_Groups',
+            row,
+            actorId: uid,
+          })
+        );
       }
       return row;
     },
-    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const toggleGroupMember = useCallback(
@@ -1090,15 +1259,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ),
       });
       if (isConnected) {
-        await postDriveAction(syncConfig, {
-          action: 'update',
-          table: 'Sub_Groups',
-          id: groupId,
-          patch: { member_ids_json },
-        });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'update',
+            table: 'Sub_Groups',
+            id: groupId,
+            patch: { member_ids_json },
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const sendGroupMessage = useCallback(
@@ -1114,10 +1286,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Group_Messages: [...(db.Group_Messages || []), row] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Group_Messages', row });
+        void runSync(() =>
+          postDriveAction(syncConfig, { action: 'insert', table: 'Group_Messages', row })
+        );
       }
     },
-    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   const pingUser = useCallback(
@@ -1140,10 +1314,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
       await persistDb({ ...db, Reminders: [row, ...(db.Reminders || [])] });
       if (isConnected) {
-        await postDriveAction(syncConfig, { action: 'insert', table: 'Reminders', row });
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'insert',
+            table: 'Reminders',
+            row,
+            actorId: currentUser?.id || '',
+          })
+        );
       }
     },
-    [currentUser?.id, db, isConnected, persistDb, syncConfig]
+    [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
   return (
@@ -1151,6 +1332,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       value={{
         ready,
         syncing,
+        syncStatus,
+        syncPendingCount,
         lastError,
         db,
         currentUser,
