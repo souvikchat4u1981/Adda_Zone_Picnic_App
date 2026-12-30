@@ -19,18 +19,19 @@ export function isNewerVersion(current: string, latest: string): boolean {
 }
 
 /**
- * Converts a Google Drive share link (`/file/d/<ID>/view`) into a direct download link.
+ * Converts a Google Drive share link (`/file/d/<ID>/view`) into a direct download link
+ * that bypasses the virus-scan warning page.
  */
 export function normalizeApkDownloadUrl(rawUrl: string): string {
   const url = String(rawUrl || '').trim();
   if (!url) return '';
   const match = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
   if (match && match[1]) {
-    return `https://drive.google.com/uc?export=download&id=${match[1]}`;
+    return `https://drive.usercontent.google.com/download?id=${match[1]}&export=download&confirm=t`;
   }
   const idParam = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
   if (url.includes('drive.google.com') && idParam && idParam[1]) {
-    return `https://drive.google.com/uc?export=download&id=${idParam[1]}`;
+    return `https://drive.usercontent.google.com/download?id=${idParam[1]}&export=download&confirm=t`;
   }
   return url;
 }

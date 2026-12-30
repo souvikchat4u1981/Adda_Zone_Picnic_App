@@ -81,3 +81,31 @@ https://script.google.com/macros/library/d/1Ek76b4e6eelgmAMVeWtSMtihIuO4HrfP-gdD
 To let other people and groups to use this project as a library, share this project with them.
 
 
+
+Deployment successfully updated.
+Version 7 on Dec 30, 2026, 12:07 PM
+Deployment ID
+AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7
+Web app
+URL
+https://script.google.com/macros/s/AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7/exec
+Library
+URL
+https://script.google.com/macros/library/d/1Ek76b4e6eelgmAMVeWtSMtihIuO4HrfP-gdDqVVGP56UHCsfeGNBzrMy/7
+To let other people and groups to use this project as a library, share this project with them.
+
+
+
+Deployment successfully updated.
+Version 8 on Dec 30, 2026, 12:22 PM
+Deployment ID
+AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7
+Web app
+URL
+https://script.google.com/macros/s/AKfycbziy_JlWrfbgBj0kzPdRbeY8BS5x928Nhz46mnaQ3eIh2n-aic8tYh_grPuwk8eNKZ7/exec
+Library
+URL
+https://script.google.com/macros/library/d/1Ek76b4e6eelgmAMVeWtSMtihIuO4HrfP-gdDqVVGP56UHCsfeGNBzrMy/8
+To let other people and groups to use this project as a library, share this project with them.
+
+

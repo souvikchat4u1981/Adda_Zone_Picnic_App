@@ -394,6 +394,37 @@ function doPost(e) {
           if (found) {
             label = String(found.title || found.name || found.question || found.text || '');
             picnicId = String(found.picnic_id || '');
+            // Move physical photo file in Google Drive to Trash when deleted from Photos
+            if (body.table === 'Photos' && found.drive_file_id) {
+              try {
+                DriveApp.getFileById(String(found.drive_file_id)).setTrashed(true);
+              } catch (_) {}
+            }
+            // When deleting a chat message with an image, also remove matching Photos row + trash Drive file
+            if ((body.table === 'Messages' || body.table === 'Group_Messages') && found.image_url) {
+              try {
+                const imgUrl = String(found.image_url);
+                const idMatch = imgUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/) || imgUrl.match(/\/d\/([a-zA-Z0-9_-]+)/);
+                const imgFileId = idMatch ? idMatch[1] : '';
+                const allPhotos = readTable_('Photos');
+                allPhotos.forEach((p) => {
+                  const pId = String(p.drive_file_id || '');
+                  const matches =
+                    (imgFileId && pId === imgFileId) ||
+                    String(p.url || '') === imgUrl ||
+                    String(p.thumb_url || '') === imgUrl;
+                  if (matches) {
+                    if (pId) {
+                      try { DriveApp.getFileById(pId).setTrashed(true); } catch (_) {}
+                    }
+                    try { deleteRow_('Photos', p.id); } catch (_) {}
+                  }
+                });
+                if (imgFileId) {
+                  try { DriveApp.getFileById(imgFileId).setTrashed(true); } catch (_) {}
+                }
+              } catch (_) {}
+            }
           }
         } catch (_) {}
         const deleted = deleteRow_(body.table, body.id);
@@ -637,6 +668,8 @@ function uploadPhotoToDrive_(body) {
     folder = getOrCreateChildFolder_(folder, 'spots');
   } else if (body.type === 'gallery') {
     folder = getOrCreateChildFolder_(folder, 'gallery');
+  } else if (body.type === 'chat') {
+    folder = getOrCreateChildFolder_(folder, 'chat');
   }
 
   const mimeType = body.mimeType || 'image/jpeg';
