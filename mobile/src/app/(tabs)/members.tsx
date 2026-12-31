@@ -1,13 +1,17 @@
 import React, { useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
@@ -15,7 +19,8 @@ import { callPhone, openInMaps, openWhatsApp, timeAgo } from '@/lib/locationUtil
 
 export default function MembersScreen() {
   const c = usePalette();
-  const { db, currentUser, getSetting, registerUser, updateUser, deleteUser, pingUser } = useApp();
+  const insets = useSafeAreaInsets();
+  const { db, currentUser, syncing, refreshFromDrive, getSetting, registerUser, updateUser, deleteUser, pingUser } = useApp();
   const isAdmin = currentUser?.role === 'admin';
   const [adding, setAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -107,10 +112,18 @@ export default function MembersScreen() {
   };
 
   return (
+    <KeyboardAvoidingView
+      style={{ flex: 1, backgroundColor: c.bg }}
+      behavior="padding"
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 80}
+    >
     <ScrollView
       style={{ backgroundColor: c.bg }}
-      contentContainerStyle={styles.container}
+      contentContainerStyle={[styles.container, { paddingBottom: Math.max(insets.bottom, 20) + 28 }]}
       keyboardShouldPersistTaps="handled"
+      refreshControl={
+        <RefreshControl refreshing={syncing} onRefresh={refreshFromDrive} tintColor={c.primary} />
+      }
     >
       <View style={styles.rowBetween}>
         <Text style={[styles.title, { color: c.text }]}>
@@ -359,6 +372,7 @@ export default function MembersScreen() {
         );
       })}
     </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 

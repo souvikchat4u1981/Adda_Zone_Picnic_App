@@ -4,12 +4,14 @@ import React, { useState } from 'react';
 import {
   Alert,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
@@ -25,7 +27,8 @@ const GROUP_CATS: Array<{ key: SubGroupCategory; label: string; emoji: string }>
 
 export default function GroupsScreen() {
   const c = usePalette();
-  const { db, createSubGroup } = useApp();
+  const insets = useSafeAreaInsets();
+  const { db, syncing, refreshFromDrive, createSubGroup } = useApp();
 
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
@@ -63,8 +66,11 @@ export default function GroupsScreen() {
   return (
     <ScrollView
       style={{ backgroundColor: c.bg }}
-      contentContainerStyle={styles.container}
+      contentContainerStyle={[styles.container, { paddingBottom: Math.max(insets.bottom, 20) + 28 }]}
       keyboardShouldPersistTaps="handled"
+      refreshControl={
+        <RefreshControl refreshing={syncing} onRefresh={refreshFromDrive} tintColor={c.primary} />
+      }
     >
       <View style={styles.rowBetween}>
         <Text style={[styles.title, { color: c.text }]}>Sub-Groups ({groups.length})</Text>
@@ -148,7 +154,12 @@ export default function GroupsScreen() {
       )}
 
       {groups.map((g) => {
-        const memberIds: string[] = JSON.parse(g.member_ids_json || '[]');
+        let memberIds: string[] = [];
+        try {
+          memberIds = JSON.parse(g.member_ids_json || '[]');
+        } catch {
+          memberIds = [];
+        }
         const msgCount = (db.Group_Messages || []).filter((m) => m.group_id === g.id).length;
         const activeLocs = (db.Live_Locations || []).filter(
           (l) => l.is_sharing && memberIds.includes(l.user_id)
@@ -158,7 +169,10 @@ export default function GroupsScreen() {
           <Pressable
             key={g.id}
             onPress={() => router.push(`/group/${g.id}` as never)}
-            style={[styles.groupCard, { backgroundColor: c.card, borderColor: c.border }]}
+            style={({ pressed }) => [
+              styles.groupCard,
+              { backgroundColor: c.card, borderColor: c.border, opacity: pressed ? 0.9 : 1 },
+            ]}
           >
             <View style={[styles.iconBox, { backgroundColor: c.primarySoft }]}>
               <Text style={{ fontSize: 26 }}>{g.emoji || '👥'}</Text>

@@ -1,10 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 import { router, useLocalSearchParams } from 'expo-router';
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Pressable,
+  RefreshControl,
   ScrollView,
   Share,
   StyleSheet,
@@ -26,7 +28,7 @@ export default function ExpensesScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const c = usePalette();
   const insets = useSafeAreaInsets();
-  const { db, deleteExpense, addSettlement, confirmSettlement, recalculateAllPicnicSplits, recalculateExpenseSplits } = useApp();
+  const { db, syncing, refreshFromDrive, deleteExpense, addSettlement, confirmSettlement, recalculateAllPicnicSplits, recalculateExpenseSplits } = useApp();
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'balances' | 'expenses' | 'settle'>('balances');
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -99,6 +101,9 @@ export default function ExpensesScreen() {
     <ScrollView
       style={{ backgroundColor: c.bg }}
       contentContainerStyle={[styles.container, { paddingBottom: Math.max(insets.bottom, 20) + 28 }]}
+      refreshControl={
+        <RefreshControl refreshing={syncing} onRefresh={refreshFromDrive} tintColor={c.primary} />
+      }
     >
       {/* Summary Header */}
       <View style={[styles.summaryCard, { backgroundColor: c.primary }]}>
@@ -168,7 +173,10 @@ export default function ExpensesScreen() {
           return (
             <Pressable
               key={t.key}
-              onPress={() => setActiveTab(t.key)}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setActiveTab(t.key);
+              }}
               style={[
                 styles.tabBtn,
                 active && { backgroundColor: c.primary },
