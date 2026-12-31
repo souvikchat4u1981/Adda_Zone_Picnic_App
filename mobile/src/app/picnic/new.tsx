@@ -52,16 +52,49 @@ export default function NewPicnicScreen() {
 
   const initialDate = (() => {
     const d = new Date();
+    let dateSet = false;
     if (existing?.event_date) {
-      const parts = existing.event_date.split('-').map(Number);
-      if (parts.length === 3 && parts[0] > 2000) {
-        d.setFullYear(parts[0], parts[1] - 1, parts[2]);
+      const rawDate = String(existing.event_date).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+        const [y, m, day] = rawDate.split('-').map(Number);
+        d.setFullYear(y, m - 1, day);
+        dateSet = true;
+      } else {
+        const parsed = new Date(rawDate);
+        if (!Number.isNaN(parsed.getTime())) {
+          d.setFullYear(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+          dateSet = true;
+        }
       }
-    } else {
+    }
+    if (!dateSet) {
       d.setDate(d.getDate() + 7);
     }
-    d.setHours(7, 0, 0, 0);
-    return d;
+
+    let timeSet = false;
+    if (existing?.meet_time) {
+      const rawTime = String(existing.meet_time).trim();
+      const match12 = rawTime.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+      if (match12) {
+        let hrs = Number(match12[1]);
+        const mins = Number(match12[2]);
+        const ampm = match12[3].toUpperCase();
+        if (ampm === 'PM' && hrs < 12) hrs += 12;
+        if (ampm === 'AM' && hrs === 12) hrs = 0;
+        d.setHours(hrs, mins, 0, 0);
+        timeSet = true;
+      } else {
+        const parsedTime = new Date(rawTime);
+        if (!Number.isNaN(parsedTime.getTime())) {
+          d.setHours(parsedTime.getHours(), parsedTime.getMinutes(), 0, 0);
+          timeSet = true;
+        }
+      }
+    }
+    if (!timeSet) {
+      d.setHours(7, 0, 0, 0);
+    }
+    return Number.isNaN(d.getTime()) ? new Date() : d;
   })();
 
   const [eventType, setEventType] = useState<EventType>(existing?.event_type ?? 'picnic');

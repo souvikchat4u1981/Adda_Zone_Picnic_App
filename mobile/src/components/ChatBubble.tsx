@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Image } from 'expo-image';
-import React from 'react';
+import { Image, type ImageLoadEventData } from 'expo-image';
+import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
@@ -8,6 +8,11 @@ import {
   getSenderColor,
   type ChatTheme,
 } from '@/lib/chatUtils';
+
+const MAX_IMG_WIDTH = 240;
+const MIN_IMG_HEIGHT = 130;
+const MAX_IMG_HEIGHT = 320;
+const DEFAULT_IMG_HEIGHT = 190;
 
 interface ChatBubbleProps {
   text: string;
@@ -45,6 +50,25 @@ export function ChatBubble({
   onImagePress,
 }: ChatBubbleProps) {
   const senderColor = getSenderColor(senderId, isDark);
+  const [imgSize, setImgSize] = useState<{ width: number; height: number; contain: boolean }>({
+    width: MAX_IMG_WIDTH,
+    height: DEFAULT_IMG_HEIGHT,
+    contain: true,
+  });
+
+  const handleImageLoad = (e: ImageLoadEventData) => {
+    const srcW = e.source?.width;
+    const srcH = e.source?.height;
+    if (!srcW || !srcH) return;
+    const rawH = Math.round((MAX_IMG_WIDTH * srcH) / srcW);
+    if (rawH > MAX_IMG_HEIGHT) {
+      setImgSize({ width: MAX_IMG_WIDTH, height: MAX_IMG_HEIGHT, contain: true });
+    } else if (rawH < MIN_IMG_HEIGHT) {
+      setImgSize({ width: MAX_IMG_WIDTH, height: MIN_IMG_HEIGHT, contain: true });
+    } else {
+      setImgSize({ width: MAX_IMG_WIDTH, height: rawH, contain: false });
+    }
+  };
 
   return (
     <Pressable
@@ -86,12 +110,17 @@ export function ChatBubble({
       {imageUrl ? (
         <Pressable
           onPress={() => onImagePress?.(imageUrl)}
-          style={styles.imageWrap}
+          style={[
+            styles.imageWrap,
+            { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)' },
+          ]}
         >
           <Image
             source={{ uri: imageUrl }}
-            style={styles.chatImage}
-            contentFit="cover"
+            style={{ width: imgSize.width, height: imgSize.height, borderRadius: 8 }}
+            contentFit={imgSize.contain ? 'contain' : 'cover'}
+            transition={150}
+            onLoad={handleImageLoad}
           />
         </Pressable>
       ) : null}
@@ -163,11 +192,8 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     overflow: 'hidden',
     marginBottom: 4,
-  },
-  chatImage: {
-    width: 220,
-    height: 180,
-    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   bodyWrap: {
     gap: 2,
