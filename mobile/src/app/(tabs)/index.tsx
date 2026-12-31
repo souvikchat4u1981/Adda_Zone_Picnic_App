@@ -18,9 +18,20 @@ import { usePalette } from '@/hooks/usePalette';
 import { formatDisplayDate, formatDisplayTime } from '@/lib/dateFormat';
 import { formatINR, getEffectiveHeads } from '@/lib/expenseEngine';
 
+function formatSyncAge(iso?: string): string {
+  if (!iso) return 'Drive Synced';
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return 'Drive Synced';
+  const min = Math.floor(ms / 60000);
+  if (min < 1) return 'Synced just now';
+  if (min < 60) return `Synced ${min}m ago`;
+  const hrs = Math.floor(min / 60);
+  return `Synced ${hrs}h ago`;
+}
+
 export default function EventsHomeScreen() {
   const c = usePalette();
-  const { db, currentUser, syncing, isConnected, refreshFromDrive } = useApp();
+  const { db, currentUser, syncing, isConnected, activeWorkspace, refreshFromDrive } = useApp();
 
   const sortedPicnics = [...db.Picnics].sort((a, b) =>
     (b.event_date || '').localeCompare(a.event_date || '')
@@ -54,12 +65,15 @@ export default function EventsHomeScreen() {
           <View>
             <Text style={[styles.brand, { color: c.text }]}>Adda Zone</Text>
             <Text style={{ color: c.textMuted, fontSize: 13 }}>
-              Hi {currentUser?.name ?? 'Friend'} · {isConnected ? 'Drive Synced' : 'Demo Mode'}
+              Hi {currentUser?.name ?? 'Friend'} · {isConnected ? (syncing ? 'Syncing…' : formatSyncAge(activeWorkspace.lastSyncedAt)) : 'Demo Mode'}
             </Text>
           </View>
           <Pressable
             onPress={() => router.push('/picnic/new')}
-            style={[styles.newBtn, { backgroundColor: c.primary }]}
+            style={({ pressed }) => [
+              styles.newBtn,
+              { backgroundColor: c.primary, opacity: pressed ? 0.85 : 1 },
+            ]}
           >
             <Ionicons name="add" size={18} color={c.primaryText} />
             <Text style={{ color: c.primaryText, fontWeight: '700', fontSize: 14 }}>New Plan</Text>
@@ -100,7 +114,10 @@ export default function EventsHomeScreen() {
             return (
               <Pressable
                 onPress={() => router.push(`/picnic/${activePicnic.id}`)}
-                style={[styles.heroCard, { backgroundColor: c.card, borderColor: c.border }]}
+                style={({ pressed }) => [
+                  styles.heroCard,
+                  { backgroundColor: c.card, borderColor: c.border, opacity: pressed ? 0.94 : 1 },
+                ]}
               >
                 {activePicnic.cover_url ? (
                   <Image
@@ -180,7 +197,10 @@ export default function EventsHomeScreen() {
                 <Pressable
                   key={p.id}
                   onPress={() => router.push(`/picnic/${p.id}`)}
-                  style={[styles.listCard, { backgroundColor: c.card, borderColor: c.border }]}
+                  style={({ pressed }) => [
+                    styles.listCard,
+                    { backgroundColor: c.card, borderColor: c.border, opacity: pressed ? 0.9 : 1 },
+                  ]}
                 >
                   <View style={[styles.listIcon, { backgroundColor: c.cardMuted }]}>
                     <Text style={{ fontSize: 24 }}>{meta.emoji}</Text>

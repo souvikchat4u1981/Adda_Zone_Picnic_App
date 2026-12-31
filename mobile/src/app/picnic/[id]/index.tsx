@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { router, useLocalSearchParams } from 'expo-router';
 import React, { useState } from 'react';
@@ -6,6 +7,7 @@ import {
   Alert,
   Linking,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -25,7 +27,7 @@ export default function PicnicDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const c = usePalette();
   const insets = useSafeAreaInsets();
-  const { db, currentUser, saveRsvp, uploadPhoto, updatePicnic, deletePicnic } = useApp();
+  const { db, currentUser, syncing, refreshFromDrive, saveRsvp, uploadPhoto, updatePicnic, deletePicnic } = useApp();
   const [uploadingCover, setUploadingCover] = useState(false);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
 
@@ -59,6 +61,7 @@ export default function PicnicDetailScreen() {
 
   const handleRsvpUpdate = async (patch: Partial<{ status: RsvpStatus; adults_count: number; kids_count: number }>) => {
     if (!currentUser) return;
+    Haptics.selectionAsync().catch(() => {});
     await saveRsvp({
       picnic_id: picnic.id,
       user_id: currentUser.id,
@@ -91,6 +94,7 @@ export default function PicnicDetailScreen() {
   };
 
   const cycleKidRatio = async () => {
+    Haptics.selectionAsync().catch(() => {});
     const next = picnic.kid_share_ratio === 0 ? 0.5 : picnic.kid_share_ratio === 0.5 ? 1 : 0;
     await updatePicnic(picnic.id, { kid_share_ratio: next });
   };
@@ -110,6 +114,9 @@ export default function PicnicDetailScreen() {
     <ScrollView
       style={{ backgroundColor: c.bg }}
       contentContainerStyle={[styles.container, { paddingBottom: Math.max(insets.bottom, 20) + 28 }]}
+      refreshControl={
+        <RefreshControl refreshing={syncing} onRefresh={refreshFromDrive} tintColor={c.primary} />
+      }
     >
       {/* Cover Banner */}
       <View style={[styles.coverCard, { backgroundColor: c.card, borderColor: c.border }]}>
@@ -176,7 +183,10 @@ export default function PicnicDetailScreen() {
           <Pressable
             key={item.label}
             onPress={() => router.push(item.path)}
-            style={[styles.navTile, { backgroundColor: c.card, borderColor: c.border }]}
+            style={({ pressed }) => [
+              styles.navTile,
+              { backgroundColor: c.card, borderColor: c.border, opacity: pressed ? 0.85 : 1 },
+            ]}
           >
             <Ionicons name={item.icon} size={22} color={item.color} />
             <Text style={{ color: c.text, fontWeight: '700', fontSize: 14 }}>{item.label}</Text>
@@ -327,11 +337,11 @@ export default function PicnicDetailScreen() {
                     <View style={[styles.counterBox, { backgroundColor: c.card, paddingVertical: 6 }]}>
                       <Text style={{ color: c.textSecondary, fontSize: 11, fontWeight: '600' }}>Adults</Text>
                       <View style={styles.counterControls}>
-                        <Pressable onPress={() => updateMemberRsvp({ adults_count: adultsVal - 1 })}>
+                        <Pressable onPress={() => updateMemberRsvp({ adults_count: adultsVal - 1 })} hitSlop={8} style={styles.stepBtn}>
                           <Text style={{ color: c.text, fontSize: 18, fontWeight: '700' }}>−</Text>
                         </Pressable>
                         <Text style={{ color: c.text, fontSize: 16, fontWeight: '800' }}>{adultsVal}</Text>
-                        <Pressable onPress={() => updateMemberRsvp({ adults_count: adultsVal + 1 })}>
+                        <Pressable onPress={() => updateMemberRsvp({ adults_count: adultsVal + 1 })} hitSlop={8} style={styles.stepBtn}>
                           <Text style={{ color: c.text, fontSize: 18, fontWeight: '700' }}>+</Text>
                         </Pressable>
                       </View>
@@ -339,11 +349,11 @@ export default function PicnicDetailScreen() {
                     <View style={[styles.counterBox, { backgroundColor: c.card, paddingVertical: 6 }]}>
                       <Text style={{ color: c.textSecondary, fontSize: 11, fontWeight: '600' }}>Kids</Text>
                       <View style={styles.counterControls}>
-                        <Pressable onPress={() => updateMemberRsvp({ kids_count: kidsVal - 1 })}>
+                        <Pressable onPress={() => updateMemberRsvp({ kids_count: kidsVal - 1 })} hitSlop={8} style={styles.stepBtn}>
                           <Text style={{ color: c.text, fontSize: 18, fontWeight: '700' }}>−</Text>
                         </Pressable>
                         <Text style={{ color: c.text, fontSize: 16, fontWeight: '800' }}>{kidsVal}</Text>
-                        <Pressable onPress={() => updateMemberRsvp({ kids_count: kidsVal + 1 })}>
+                        <Pressable onPress={() => updateMemberRsvp({ kids_count: kidsVal + 1 })} hitSlop={8} style={styles.stepBtn}>
                           <Text style={{ color: c.text, fontSize: 18, fontWeight: '700' }}>+</Text>
                         </Pressable>
                       </View>

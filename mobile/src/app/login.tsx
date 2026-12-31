@@ -201,6 +201,9 @@ export default function LoginScreen() {
                   keyboardType="number-pad"
                   secureTextEntry
                   maxLength={4}
+                  autoFocus
+                  returnKeyType="done"
+                  onSubmitEditing={handleVerifyOrSetPin}
                   value={enteredPin}
                   onChangeText={(v) => setEnteredPin(v.replace(/\D/g, '').slice(0, 4))}
                   style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.bg }]}
