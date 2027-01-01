@@ -1,6 +1,6 @@
 import type { Workspace } from '@/types/models';
 
-export const APP_VERSION = '2.5';
+export const APP_VERSION = '2.6';
 export const DEFAULT_DRIVE_FOLDER_ID = '1fwDDKIrqBGVycWXkFR_dAaAutyiMERWT';
 export const DEFAULT_DRIVE_FOLDER_URL =
   'https://drive.google.com/drive/folders/1fwDDKIrqBGVycWXkFR_dAaAutyiMERWT?usp=sharing';

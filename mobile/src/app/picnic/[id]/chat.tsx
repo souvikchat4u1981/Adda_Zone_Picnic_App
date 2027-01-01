@@ -5,6 +5,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   KeyboardAvoidingView,
   Modal,
   type NativeScrollEvent,
@@ -16,6 +17,7 @@ import {
   Text,
   TextInput,
   useColorScheme,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -26,6 +28,7 @@ import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
 import {
   formatChatDayLabel,
+  formatChatTime,
   getChatDateKey,
   getChatTheme,
 } from '@/lib/chatUtils';
@@ -56,12 +59,14 @@ export default function ChatScreen() {
     markChatRead,
   } = useApp();
 
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const scrollRef = useRef<any>(null);
+  const viewerListRef = useRef<FlatList<Message> | null>(null);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [uploadingImg, setUploadingImg] = useState(false);
   const [showEmojiTray, setShowEmojiTray] = useState(false);
-  const [viewerUrl, setViewerUrl] = useState<string | null>(null);
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [selectedMsg, setSelectedMsg] = useState<Message | null>(null);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [showPollForm, setShowPollForm] = useState(false);
@@ -72,8 +77,35 @@ export default function ChatScreen() {
   const messages = [...db.Messages]
     .filter((m) => m.picnic_id === id)
     .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+  const imageMessages = messages.filter((m) => Boolean(m.image_url));
+  const activeImageMsg =
+    viewerIndex !== null && imageMessages[viewerIndex] ? imageMessages[viewerIndex] : null;
   const pinned = messages.filter((m) => m.is_pinned);
   const polls = db.Polls.filter((p) => p.picnic_id === id);
+
+  const openImageViewer = (msgId: string, url: string) => {
+    const byId = imageMessages.findIndex((m) => m.id === msgId);
+    if (byId >= 0) {
+      setViewerIndex(byId);
+      return;
+    }
+    const byUrl = imageMessages.findIndex((m) => m.image_url === url);
+    if (byUrl >= 0) setViewerIndex(byUrl);
+  };
+
+  const scrollViewerTo = (nextIdx: number) => {
+    if (nextIdx < 0 || nextIdx >= imageMessages.length) return;
+    setViewerIndex(nextIdx);
+    viewerListRef.current?.scrollToIndex({ index: nextIdx, animated: true });
+  };
+
+  const handleViewerScrollEnd = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const offsetX = e.nativeEvent.contentOffset.x;
+    const nextIdx = Math.round(offsetX / Math.max(screenWidth, 1));
+    if (nextIdx >= 0 && nextIdx < imageMessages.length) {
+      setViewerIndex(nextIdx);
+    }
+  };
 
   const prevCountRef = useRef(0);
   const lastMarkedReadRef = useRef('');
@@ -366,7 +398,7 @@ export default function ChatScreen() {
                   theme={theme}
                   isDark={isDark}
                   onLongPress={() => handleMessageLongPress(m)}
-                  onImagePress={(url) => setViewerUrl(url)}
+                  onImagePress={(url) => openImageViewer(m.id, url)}
                 />
               </React.Fragment>
             );
@@ -591,27 +623,100 @@ export default function ChatScreen() {
         </Pressable>
       </Modal>
 
-      {/* Full-screen photo viewer */}
+      {/* Swipeable Full-Screen Photo Viewer (WhatsApp style) */}
       <Modal
-        visible={Boolean(viewerUrl)}
+        visible={viewerIndex !== null && imageMessages.length > 0}
         transparent
         animationType="fade"
-        onRequestClose={() => setViewerUrl(null)}
+        onRequestClose={() => setViewerIndex(null)}
       >
         <View style={styles.viewerBackdrop}>
-          <Pressable
-            onPress={() => setViewerUrl(null)}
-            style={styles.viewerClose}
-          >
-            <Ionicons name="close" size={28} color="#FFFFFF" />
-          </Pressable>
-          {viewerUrl ? (
-            <Image
-              source={{ uri: viewerUrl }}
-              style={styles.viewerImage}
-              contentFit="contain"
+          <View style={[styles.viewerTopBar, { paddingTop: Math.max(insets.top, 16) + 8 }]}>
+            <Pressable
+              onPress={() => setViewerIndex(null)}
+              hitSlop={10}
+              style={styles.viewerIconBtn}
+            >
+              <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
+            </Pressable>
+            <View style={{ flex: 1, alignItems: 'center' }}>
+              <Text style={styles.viewerCounter}>
+                {viewerIndex !== null ? `${viewerIndex + 1} / ${imageMessages.length}` : ''}
+              </Text>
+              {activeImageMsg ? (
+                <Text style={styles.viewerMeta} numberOfLines={1}>
+                  {userName(activeImageMsg.sender_id)}
+                  {formatChatDayLabel(activeImageMsg.created_at)
+                    ? ` · ${formatChatDayLabel(activeImageMsg.created_at)}`
+                    : ''}
+                  {` · ${formatChatTime(activeImageMsg.created_at)}`}
+                </Text>
+              ) : null}
+            </View>
+            <View style={styles.viewerIconBtn} />
+          </View>
+
+          {viewerIndex !== null ? (
+            <FlatList
+              ref={viewerListRef}
+              data={imageMessages}
+              keyExtractor={(item) => item.id}
+              horizontal
+              pagingEnabled
+              showsHorizontalScrollIndicator={false}
+              initialScrollIndex={Math.min(viewerIndex, Math.max(imageMessages.length - 1, 0))}
+              getItemLayout={(_, index) => ({
+                length: screenWidth,
+                offset: screenWidth * index,
+                index,
+              })}
+              onMomentumScrollEnd={handleViewerScrollEnd}
+              renderItem={({ item }) => (
+                <View
+                  style={{
+                    width: screenWidth,
+                    height: screenHeight - 160,
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                  }}
+                >
+                  <Image
+                    source={{ uri: item.image_url }}
+                    style={{ width: screenWidth, height: '100%' }}
+                    contentFit="contain"
+                    transition={120}
+                  />
+                </View>
+              )}
             />
           ) : null}
+
+          {viewerIndex !== null && viewerIndex > 0 ? (
+            <Pressable
+              onPress={() => scrollViewerTo(viewerIndex - 1)}
+              style={[styles.navArrow, { left: 10 }]}
+              hitSlop={10}
+            >
+              <Ionicons name="chevron-back" size={26} color="#FFFFFF" />
+            </Pressable>
+          ) : null}
+          {viewerIndex !== null && viewerIndex < imageMessages.length - 1 ? (
+            <Pressable
+              onPress={() => scrollViewerTo(viewerIndex + 1)}
+              style={[styles.navArrow, { right: 10 }]}
+              hitSlop={10}
+            >
+              <Ionicons name="chevron-forward" size={26} color="#FFFFFF" />
+            </Pressable>
+          ) : null}
+
+          <View style={[styles.viewerBottomBar, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
+            {activeImageMsg?.text ? (
+              <Text style={styles.viewerCaption}>{activeImageMsg.text}</Text>
+            ) : (
+              <Text style={styles.viewerHint}>Swipe left or right to browse chat photos</Text>
+            )}
+          </View>
         </View>
       </Modal>
     </KeyboardAvoidingView>
@@ -736,20 +841,59 @@ const styles = StyleSheet.create({
   },
   viewerBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.94)',
+    backgroundColor: 'rgba(0,0,0,0.96)',
+    justifyContent: 'space-between',
+  },
+  viewerTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingBottom: 10,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    zIndex: 10,
+  },
+  viewerIconBtn: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
     justifyContent: 'center',
+  },
+  viewerCounter: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  viewerMeta: {
+    color: 'rgba(255,255,255,0.78)',
+    fontSize: 12,
+    marginTop: 1,
+  },
+  navArrow: {
+    position: 'absolute',
+    top: '50%',
+    marginTop: -22,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 10,
+  },
+  viewerBottomBar: {
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    backgroundColor: 'rgba(0,0,0,0.45)',
     alignItems: 'center',
   },
-  viewerClose: {
-    position: 'absolute',
-    top: 48,
-    right: 18,
-    zIndex: 10,
-    padding: 8,
+  viewerCaption: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    textAlign: 'center',
   },
-  viewerImage: {
-    width: '100%',
-    height: '80%',
+  viewerHint: {
+    color: 'rgba(255,255,255,0.65)',
+    fontSize: 12,
   },
   sendBtn: {
     width: 44,

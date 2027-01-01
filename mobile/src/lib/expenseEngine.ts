@@ -37,6 +37,16 @@ export function getEffectiveHeads(rsvp: RSVP | undefined, kidShareRatio: number)
   return adults + guests + kids * (Number.isFinite(ratio) ? ratio : 0.5);
 }
 
+export function getSplitMemberIds(users: User[], rsvps: RSVP[]): string[] {
+  const goingIds = users
+    .filter((u) => {
+      const r = rsvps.find((x) => x.user_id === u.id);
+      return r && r.status === 'going';
+    })
+    .map((u) => u.id);
+  return goingIds.length > 0 ? goingIds : users.map((u) => u.id);
+}
+
 export function computeSplits(params: {
   totalAmount: number;
   splitType: SplitType;
@@ -57,33 +67,46 @@ export function computeSplits(params: {
 
   let weights: Array<{ userId: string; weight: number }> = [];
 
-  if (splitType === 'equal_family' || splitType === 'selected') {
+  if (splitType === 'selected') {
     weights = memberIds.map((userId) => ({ userId, weight: 1 }));
+  } else if (splitType === 'equal_family') {
+    weights = memberIds.map((userId) => {
+      const r = rsvps.find((x) => x.user_id === userId);
+      if (r && r.status === 'not_going') return { userId, weight: 0 };
+      const totalHeads =
+        r
+          ? (Number(r.adults_count) || 0) +
+            (Number(r.guests_count) || 0) +
+            (Number(r.kids_count) || 0)
+          : 1;
+      return { userId, weight: totalHeads > 0 ? 1 : 0 };
+    });
   } else if (splitType === 'adults_only') {
     weights = memberIds.map((userId) => {
       const r = rsvps.find((x) => x.user_id === userId);
-      const w =
-        r && r.status !== 'not_going'
-          ? (Number(r.adults_count) || 0) + (Number(r.guests_count) || 0)
-          : 1;
+      if (!r) return { userId, weight: 1 };
+      if (r.status === 'not_going') return { userId, weight: 0 };
+      const w = (Number(r.adults_count) || 0) + (Number(r.guests_count) || 0);
       return { userId, weight: Math.max(w, 0) };
     });
   } else {
     // per_head using per-picnic kid_share_ratio
     weights = memberIds.map((userId) => {
       const r = rsvps.find((x) => x.user_id === userId);
+      if (!r) return { userId, weight: 1 };
       const w = getEffectiveHeads(r, kidShareRatio);
-      return { userId, weight: w > 0 ? w : 1 };
+      return { userId, weight: w > 0 ? w : 0 };
     });
   }
 
-  const totalWeight = weights.reduce((acc, w) => acc + w.weight, 0);
+  const activeWeights = weights.filter((w) => w.weight > 0);
+  const totalWeight = activeWeights.reduce((acc, w) => acc + w.weight, 0);
   if (totalWeight <= 0) return [];
 
   let allocated = 0;
-  return weights.map((w, idx) => {
+  return activeWeights.map((w, idx) => {
     const share =
-      idx === weights.length - 1
+      idx === activeWeights.length - 1
         ? round2(total - allocated)
         : round2((total * w.weight) / totalWeight);
     allocated = round2(allocated + share);

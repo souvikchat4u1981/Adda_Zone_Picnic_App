@@ -16,7 +16,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { EXPENSE_CATEGORIES } from '@/constants/palette';
 import { useApp } from '@/context/AppContext';
 import { usePalette } from '@/hooks/usePalette';
-import { computeSplits, round2 } from '@/lib/expenseEngine';
+import { computeSplits, getSplitMemberIds, round2 } from '@/lib/expenseEngine';
 import type { ExpenseCategory, SplitType } from '@/types/models';
 
 const SPLIT_OPTIONS: Array<{ key: SplitType; label: string }> = [
@@ -66,10 +66,10 @@ export default function AddExpenseScreen() {
   });
 
   // Selected members for split
-  const [selectedIds, setSelectedIds] = useState<string[]>(
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     existingSplits.length > 0
       ? existingSplits.map((s) => s.user_id)
-      : db.Users.map((u) => u.id)
+      : getSplitMemberIds(db.Users, rsvps)
   );
   const [customShares, setCustomShares] = useState<Record<string, string>>(() => {
     const map: Record<string, string> = {};

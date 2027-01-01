@@ -4,7 +4,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { DEFAULT_WORKSPACE } from '@/constants/config';
 import { createEmptyDb, DEMO_DB } from '@/lib/demoData';
 import { fetchBootstrap, postDriveAction } from '@/lib/driveApi';
-import { computeSplits, round2 } from '@/lib/expenseEngine';
+import { computeSplits, getSplitMemberIds, round2 } from '@/lib/expenseEngine';
 import { registerForExpoPushToken } from '@/lib/notifications';
 import type {
   ActivityItem,
@@ -677,11 +677,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // Auto re-split non-custom expenses for this picnic using updated headcount & all going members
       const picnic = db.Picnics.find((p) => p.id === input.picnic_id);
       const picnicRsvps = nextRsvps.filter((r) => r.picnic_id === input.picnic_id);
-      const goingIds = db.Users.filter((u) => {
-        const r = picnicRsvps.find((x) => x.user_id === u.id);
-        return r && r.status === 'going';
-      }).map((u) => u.id);
-      const memberIds = goingIds.length > 0 ? goingIds : db.Users.map((u) => u.id);
+      const memberIds = getSplitMemberIds(db.Users, picnicRsvps);
 
       const targetExpenses = db.Expenses.filter(
         (e) =>
@@ -691,6 +687,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       const updatedIds = new Set(targetExpenses.map((e) => e.id));
       const newSplits: ExpenseSplit[] = [];
+      const payloadItems: Array<{
+        expense_id: string;
+        picnic_id: string;
+        title: string;
+        splits: Array<{ user_id: string; share_amount: number }>;
+      }> = [];
       targetExpenses.forEach((exp) => {
         const computed = computeSplits({
           totalAmount: Number(exp.total_amount || 0),
@@ -708,6 +710,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             share_amount: round2(s.share_amount),
           });
         });
+        payloadItems.push({
+          expense_id: exp.id,
+          picnic_id: input.picnic_id,
+          title: exp.title,
+          splits: computed,
+        });
       });
 
       await persistDb({
@@ -719,15 +727,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : db.Expense_Splits,
       });
       if (isConnected) {
-        void runSync(() =>
-          postDriveAction(syncConfig, {
+        void runSync(async () => {
+          await postDriveAction(syncConfig, {
             action: 'upsert',
             table: 'RSVPs',
             row,
             matchKeys: ['picnic_id', 'user_id'],
             actorId: currentUser?.id || input.user_id,
-          })
-        );
+          });
+          if (payloadItems.length > 0) {
+            await postDriveAction(syncConfig, {
+              action: 'updateSplits',
+              actorId: currentUser?.id || input.user_id,
+              items: payloadItems,
+            });
+          }
+        });
       }
     },
     [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
@@ -859,7 +874,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const newSplitsRaw = computeSplits({
         totalAmount: Number(expense.total_amount || 0),
         splitType: expense.split_type,
-        memberIds: db.Users.map((u) => u.id),
+        memberIds: getSplitMemberIds(db.Users, rsvps),
         rsvps,
         kidShareRatio: picnic?.kid_share_ratio ?? 0.5,
       });
@@ -904,7 +919,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (picnicId: string) => {
       const picnic = db.Picnics.find((p) => p.id === picnicId);
       const rsvps = db.RSVPs.filter((r) => r.picnic_id === picnicId);
-      const allUsers = db.Users.map((u) => u.id);
+      const activeMembers = getSplitMemberIds(db.Users, rsvps);
       const targetExpenses = db.Expenses.filter(
         (e) => e.picnic_id === picnicId && e.split_type !== 'custom' && e.split_type !== 'selected'
       );
@@ -923,7 +938,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const computed = computeSplits({
           totalAmount: Number(expense.total_amount || 0),
           splitType: expense.split_type,
-          memberIds: allUsers,
+          memberIds: activeMembers,
           rsvps,
           kidShareRatio: picnic?.kid_share_ratio ?? 0.5,
         });

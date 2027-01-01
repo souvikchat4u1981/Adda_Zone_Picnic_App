@@ -11,6 +11,7 @@ import {
   Share,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -22,6 +23,8 @@ import {
   computeBalances,
   computeMinimumTransfers,
   formatINR,
+  getEffectiveHeads,
+  getSplitMemberIds,
 } from '@/lib/expenseEngine';
 
 export default function ExpensesScreen() {
@@ -31,6 +34,7 @@ export default function ExpensesScreen() {
   const { db, syncing, refreshFromDrive, deleteExpense, addSettlement, confirmSettlement, recalculateAllPicnicSplits, recalculateExpenseSplits } = useApp();
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'balances' | 'expenses' | 'settle'>('balances');
+  const [searchQuery, setSearchQuery] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   const runBusy = async (key: string, fn: () => Promise<void>) => {
@@ -51,6 +55,11 @@ export default function ExpensesScreen() {
   const splits = db.Expense_Splits.filter((s) => s.picnic_id === id);
   const settlements = db.Settlements.filter((s) => s.picnic_id === id);
 
+  const rsvps = db.RSVPs.filter((r) => r.picnic_id === id);
+  const activeMemberIds = getSplitMemberIds(db.Users, rsvps).filter((uid) => {
+    const r = rsvps.find((x) => x.user_id === uid);
+    return !r || (r.status !== 'not_going' && getEffectiveHeads(r, picnic?.kid_share_ratio ?? 0.5) > 0);
+  });
   const balances = computeBalances({ users: db.Users, payers, splits, settlements });
   const transfers = computeMinimumTransfers(balances);
   const totalSpent = expenses.reduce((a, e) => a + Number(e.total_amount || 0), 0);
@@ -58,13 +67,38 @@ export default function ExpensesScreen() {
   const hasOutdatedSplit = expenses.some((e) => {
     if (e.split_type === 'custom' || e.split_type === 'selected') return false;
     const splitUsers = new Set(splits.filter((s) => s.expense_id === e.id).map((s) => s.user_id));
-    return db.Users.some((u) => !splitUsers.has(u.id));
+    if (activeMemberIds.some((uid) => !splitUsers.has(uid))) return true;
+    const activeSet = new Set(activeMemberIds);
+    return Array.from(splitUsers).some((uid) => !activeSet.has(uid));
   });
 
   const userName = (uid: string) => {
     const u = db.Users.find((x) => x.id === uid);
     return u?.name ?? 'Member';
   };
+
+  const q = searchQuery.trim().toLowerCase();
+  const filteredBalances = q
+    ? balances.filter(
+        (b) =>
+          b.familyName.toLowerCase().includes(q) ||
+          b.name.toLowerCase().includes(q)
+      )
+    : balances;
+  const filteredTransfers = q
+    ? transfers.filter(
+        (t) =>
+          userName(t.fromUserId).toLowerCase().includes(q) ||
+          userName(t.toUserId).toLowerCase().includes(q)
+      )
+    : transfers;
+  const filteredSettlements = q
+    ? settlements.filter(
+        (s) =>
+          userName(s.from_user_id).toLowerCase().includes(q) ||
+          userName(s.to_user_id).toLowerCase().includes(q)
+      )
+    : settlements;
 
   const handleMarkPaid = async (fromUserId: string, toUserId: string, amount: number) => {
     await runBusy(`pay_${fromUserId}_${toUserId}`, async () => {
@@ -136,7 +170,7 @@ export default function ExpensesScreen() {
           onPress={() =>
             runBusy('resplit_all', async () => {
               await recalculateAllPicnicSplits(id);
-              Alert.alert('Updated!', 'All auto-split expenses now include every current member.');
+              Alert.alert('Updated!', `All auto-split expenses now match the ${activeMemberIds.length} active going families.`);
             })
           }
           style={[
@@ -146,10 +180,10 @@ export default function ExpensesScreen() {
         >
           <View style={{ flex: 1, gap: 2 }}>
             <Text style={{ color: c.amber, fontWeight: '800', fontSize: 13 }}>
-              New member not in existing splits
+              Splits out of sync with RSVP
             </Text>
             <Text style={{ color: c.text, fontSize: 12 }}>
-              Tap here to re-split all expenses with all {db.Users.length} members.
+              Tap here to re-split across {activeMemberIds.length} active going families.
             </Text>
           </View>
           {busyKey === 'resplit_all' ? (
@@ -197,14 +231,41 @@ export default function ExpensesScreen() {
         })}
       </View>
 
+      {/* Search bar for Balances & Settle */}
+      {(activeTab === 'balances' || activeTab === 'settle') && (
+        <View style={[styles.searchBox, { backgroundColor: c.card, borderColor: c.border }]}>
+          <Ionicons name="search-outline" size={18} color={c.textMuted} />
+          <TextInput
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder={
+              activeTab === 'balances'
+                ? 'Search family or member...'
+                : 'Search payer or receiver...'
+            }
+            placeholderTextColor={c.textMuted}
+            style={[styles.searchInput, { color: c.text }]}
+            autoCorrect={false}
+            clearButtonMode="while-editing"
+          />
+          {searchQuery.length > 0 ? (
+            <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+              <Ionicons name="close-circle" size={18} color={c.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+      )}
+
       {/* Settle Up Suggestions */}
       {activeTab === 'settle' && (
       <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
         <Text style={[styles.sectionTitle, { color: c.text }]}>Who Owes Whom</Text>
         {transfers.length === 0 ? (
           <Text style={{ color: c.green, fontWeight: '600' }}>✅ All settled up!</Text>
+        ) : filteredTransfers.length === 0 ? (
+          <Text style={{ color: c.textMuted, fontSize: 13 }}>No matching transfers for "{searchQuery.trim()}".</Text>
         ) : (
-          transfers.map((t, idx) => (
+          filteredTransfers.map((t, idx) => (
             <View key={idx} style={[styles.transferRow, { borderTopColor: c.border }]}>
               <View style={{ flex: 1 }}>
                 <Text style={{ color: c.text, fontWeight: '700', fontSize: 14 }}>
@@ -232,10 +293,10 @@ export default function ExpensesScreen() {
       )}
 
       {/* Pending / Confirmed Settlements */}
-      {activeTab === 'settle' && settlements.length > 0 && (
+      {activeTab === 'settle' && filteredSettlements.length > 0 && (
         <View style={[styles.card, { backgroundColor: c.card, borderColor: c.border }]}>
           <Text style={[styles.sectionTitle, { color: c.text }]}>Repayments Log</Text>
-          {settlements.map((s) => (
+          {filteredSettlements.map((s) => (
             <View key={s.id} style={[styles.transferRow, { borderTopColor: c.border }]}>
               <View style={{ flex: 1 }}>
                 <Text style={{ color: c.text, fontWeight: '600', fontSize: 14 }}>
@@ -277,7 +338,7 @@ export default function ExpensesScreen() {
             onPress={() =>
               runBusy('resplit_all', async () => {
                 await recalculateAllPicnicSplits(id);
-                Alert.alert('Updated!', `Re-split all expenses across all ${db.Users.length} families.`);
+                Alert.alert('Updated!', `Re-split all expenses across ${activeMemberIds.length} active going families.`);
               })
             }
             style={[styles.smallBtn, { backgroundColor: c.blueSoft, minWidth: 96, alignItems: 'center' }]}
@@ -292,7 +353,12 @@ export default function ExpensesScreen() {
         <Text style={{ color: c.textMuted, fontSize: 11, marginTop: -6 }}>
           Tap any person to see every expense they paid & their share.
         </Text>
-        {balances.map((b) => {
+        {filteredBalances.length === 0 ? (
+          <Text style={{ color: c.textMuted, fontSize: 13, paddingVertical: 8 }}>
+            {q ? `No family found for "${searchQuery.trim()}".` : 'No balances yet.'}
+          </Text>
+        ) : null}
+        {filteredBalances.map((b) => {
           const isOpen = expandedUserId === b.userId;
           const paidItems = payers
             .filter((p) => p.user_id === b.userId && Number(p.amount_paid) > 0)
@@ -471,6 +537,20 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  searchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    paddingVertical: 0,
   },
   row: { flexDirection: 'row', gap: 10 },
   heroBtn: { flex: 1, paddingVertical: 11, borderRadius: 12, alignItems: 'center' },

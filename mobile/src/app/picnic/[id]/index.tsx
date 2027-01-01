@@ -51,7 +51,7 @@ export default function PicnicDetailScreen() {
     (a, e) => a + Number(e.total_amount || 0),
     0
   );
-  const photoCount = db.Photos.filter((p) => p.picnic_id === picnic.id).length;
+  const photoCount = db.Photos.filter((p) => p.picnic_id === picnic.id && p.type !== 'chat').length;
   const activityCount = db.Activities.filter((a) => a.picnic_id === picnic.id).length;
   const msgCount = db.Messages.filter((m) => m.picnic_id === picnic.id).length;
 
