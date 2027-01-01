@@ -78,71 +78,69 @@ export function buildWhatsAppReport(input: ReportInput): string {
   });
   const collectors = Array.from(collectorMap.values()).sort((a, b) => b.total - a.total);
 
+  const goingInline = goingList
+    .map(({ user, rsvp }) => {
+      const a = (Number(rsvp?.adults_count) || 0) + (Number(rsvp?.guests_count) || 0);
+      const k = Number(rsvp?.kids_count) || 0;
+      return `${user.name}(${k > 0 ? `${a}A+${k}K` : `${a}A`})`;
+    })
+    .join(', ');
+
   const lines: string[] = [
-    `🧺 *${title}*${dateStr ? ` (${dateStr})` : ''}`,
-    `Status: ${picnic?.status === 'completed' ? 'CLOSED' : 'OPEN'}`,
-    `Total Expense: *${formatINR(totalSpent)}*`,
-    `Going: *${goingList.length} Families* (${totalAdults}A + ${totalKids}K = ${payableHeads} Payable Heads)`,
-    `Kids Ratio: ${kidRatio}x`,
+    `🧺 *${title}*${dateStr ? ` (${dateStr})` : ''} · ${picnic?.status === 'completed' ? 'CLOSED' : 'OPEN'}`,
+    `Total: *${formatINR(totalSpent)}* | Going: *${goingList.length}* (${totalAdults}A+${totalKids}K = ${payableHeads}h, kid ${kidRatio}x)`,
     '',
-    '━━━━━━━━━━━━━━━━━━━━',
-    '👥 *1. WHO IS GOING*',
-    ...(goingList.length > 0
-      ? goingList.map(({ user, rsvp }) => {
-          const a = (Number(rsvp?.adults_count) || 0) + (Number(rsvp?.guests_count) || 0);
-          const k = Number(rsvp?.kids_count) || 0;
-          const h = getEffectiveHeads(rsvp, kidRatio);
-          return `• ${user.family_name || user.name}: ${a}A, ${k}K (${h} heads)`;
-        })
-      : ['• No confirmed RSVPs yet']),
+    `👥 *1. GOING (${goingList.length})*`,
+    goingList.length > 0 ? goingInline : 'No confirmed RSVPs yet',
     '',
-    '━━━━━━━━━━━━━━━━━━━━',
-    `💰 *2. ADVANCE POOL (${formatINR(totalAdv)})*`,
+    `💰 *2. ADVANCE (${formatINR(totalAdv)})*`,
     ...(collectors.length > 0
       ? [
           ...collectors.map(
-            (col) => `• *${getUserName(users, col.id)}* holds ${formatINR(col.total)} (${col.count} payment${col.count > 1 ? 's' : ''})`
+            (col) => `• ${getUserName(users, col.id)} holds *${formatINR(col.total)}* (${col.count})`
           ),
-          '',
-          '_Details:_',
-          ...advances.map((s) => {
-            const from = getUserName(users, s.from_user_id);
-            const to = getUserName(users, s.to_user_id);
-            const label = s.from_user_id === s.to_user_id ? `${from} (Self-held)` : `${from} → ${to}`;
-            return `  - ${label}: ${formatINR(s.amount)} (${s.method.toUpperCase()}, ${s.status})`;
-          }),
+          advances
+            .map((s) => {
+              const from = getUserName(users, s.from_user_id);
+              const to = getUserName(users, s.to_user_id);
+              const pair = s.from_user_id === s.to_user_id ? `${from}(Self)` : `${from}→${to}`;
+              const pend = s.status !== 'confirmed' ? '🟡' : '';
+              return `${pair} ${formatINR(s.amount)}${pend}`;
+            })
+            .join(', '),
         ]
-      : ['• No advance payments recorded']),
+      : ['None']),
     '',
-    '━━━━━━━━━━━━━━━━━━━━',
-    `🧾 *3. EXPENSES (${expenses.length}) — ${formatINR(totalSpent)}*`,
+    `🧾 *3. EXPENSES (${expenses.length})*`,
     ...(expenses.length > 0
       ? expenses.map((e) => {
           const ep = payers
             .filter((p) => p.expense_id === e.id && Number(p.amount_paid) > 0)
             .map((p) => `${getUserName(users, p.user_id)} ${formatINR(p.amount_paid)}`)
             .join(', ');
-          return `• ${e.title}: ${formatINR(e.total_amount)} [${e.category}]${ep ? ` — Paid by ${ep}` : ''}`;
+          return `• ${e.title}: ${formatINR(e.total_amount)}${ep ? ` (${ep})` : ''}`;
         })
-      : ['• No expenses yet']),
+      : ['None']),
     '',
-    '━━━━━━━━━━━━━━━━━━━━',
     '📊 *4. BALANCE SHEET*',
     ...balances.map((b) => {
-      const parts = [`Paid ${formatINR(b.paid)}`];
-      if (b.sentConfirmed > 0) parts.push(`Adv ${formatINR(b.sentConfirmed)}`);
-      if (b.receivedConfirmed > 0) parts.push(`Held ${formatINR(b.receivedConfirmed)}`);
-      parts.push(`Share ${formatINR(b.share)}`);
-      return `• ${b.familyName}: *${b.net >= 0 ? '+' : ''}${formatINR(b.net)}* (${parts.join(' · ')})`;
+      const parts: string[] = [];
+      if (b.paid > 0) parts.push(`P:${formatINR(b.paid)}`);
+      if (b.sentConfirmed > 0) parts.push(`A:${formatINR(b.sentConfirmed)}`);
+      if (b.receivedConfirmed > 0) parts.push(`H:${formatINR(b.receivedConfirmed)}`);
+      parts.push(`S:${formatINR(b.share)}`);
+      const dot = b.net > 0 ? '🟢' : b.net < 0 ? '🔴' : '⚪';
+      return `${dot} ${b.name}: *${b.net >= 0 ? '+' : ''}${formatINR(b.net)}* (${parts.join(' ')})`;
     }),
     '',
-    '━━━━━━━━━━━━━━━━━━━━',
-    '🤝 *5. FINAL SETTLEMENT (WHO OWES WHOM)*',
+    '🤝 *5. SETTLEMENT*',
     ...(transfers.length > 0
       ? transfers.map(
           (t) => `• ${getUserName(users, t.fromUserId)} → ${getUserName(users, t.toUserId)}: *${formatINR(t.amount)}*`
         )
-      : ['✅ Everything is settled!']),
+      : ['✅ All settled!']),
+    '',
+    '_P=Paid A=Adv H=Held S=Share · Use PDF/CSV for full tables_',
   ];
 
   return lines.join('\n');
