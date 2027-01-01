@@ -138,7 +138,14 @@ export default function PicnicDetailScreen() {
         </Pressable>
 
         <View style={{ padding: 16, gap: 6 }}>
-          <Text style={[styles.title, { color: c.text }]}>{picnic.title}</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <Text style={[styles.title, { color: c.text }]}>{picnic.title}</Text>
+            {picnic.status === 'completed' && (
+              <View style={{ backgroundColor: c.cardMuted, borderWidth: 1, borderColor: c.border, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999 }}>
+                <Text style={{ color: c.textSecondary, fontSize: 10.5, fontWeight: '800' }}>🔒 CLOSED</Text>
+              </View>
+            )}
+          </View>
           <Text style={{ color: c.textSecondary, fontSize: 13 }}>
             📅 {formatDisplayDate(picnic.event_date)} · ⏰ {formatDisplayTime(picnic.meet_time)}
           </Text>

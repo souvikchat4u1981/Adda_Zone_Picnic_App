@@ -89,6 +89,10 @@ export default function AddExpenseScreen() {
   };
 
   const handleSave = async () => {
+    if (picnic?.status === 'completed') {
+      Alert.alert('Event Closed', 'This event is locked. Ask an admin to reopen it before editing expenses.');
+      return;
+    }
     const amount = round2(Number(totalAmount) || 0);
     if (!title.trim() || amount <= 0) {
       Alert.alert('Missing info', 'Enter a title and amount greater than 0.');

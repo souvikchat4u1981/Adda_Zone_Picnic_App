@@ -91,6 +91,7 @@ interface AppContextValue {
   recalculateAllPicnicSplits: (picnicId: string) => Promise<void>;
   addSettlement: (settlement: Omit<Settlement, 'id' | 'paid_at' | 'confirmed_at'>) => Promise<void>;
   confirmSettlement: (settlementId: string) => Promise<void>;
+  deleteSettlement: (settlementId: string) => Promise<void>;
   uploadPhoto: (params: {
     picnic_id: string;
     type: 'cover' | 'spot' | 'gallery' | 'chat';
@@ -1026,6 +1027,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [currentUser?.id, db, isConnected, persistDb, runSync, syncConfig]
   );
 
+  const deleteSettlement = useCallback(
+    async (settlementId: string) => {
+      updateDb((prev) => ({
+        ...prev,
+        Settlements: prev.Settlements.filter((s) => s.id !== settlementId),
+      }));
+      if (isConnected) {
+        void runSync(() =>
+          postDriveAction(syncConfig, {
+            action: 'delete',
+            table: 'Settlements',
+            id: settlementId,
+            actorId: currentUser?.id || '',
+          })
+        );
+      }
+    },
+    [currentUser?.id, isConnected, runSync, syncConfig, updateDb]
+  );
+
   const uploadPhoto = useCallback(
     async (params: {
       picnic_id: string;
@@ -1650,6 +1671,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       recalculateAllPicnicSplits,
       addSettlement,
       confirmSettlement,
+      deleteSettlement,
       uploadPhoto,
       deletePhoto,
       sendMessage,
@@ -1709,6 +1731,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       recalculateAllPicnicSplits,
       addSettlement,
       confirmSettlement,
+      deleteSettlement,
       uploadPhoto,
       deletePhoto,
       sendMessage,
